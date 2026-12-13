@@ -1,0 +1,85 @@
+# Void
+
+A lightweight Go Pi-hole-style DNS network blocker with an embedded web interface and SQLite persistence for query logs, blocklists, manual allow/block rules, and DNS settings.
+
+## Features
+
+- **Pure Go DNS Server (UDP + TCP)**: Custom RFC 1035 wire parser/serializer.
+- **SQLite Persistence (`void.db`)**: Stores all query logs, settings, blocklists, cached blocklist domains, and manual rules in `<data-dir>/void.db` (automatically migrates legacy `state.json` and `lists/*.list` on first startup).
+- **Flexible Blocking Modes**:
+  - `null` (default): returns `0.0.0.0` for `A`, `::` for `AAAA`, and `NODATA` for other record types (`HTTPS`, `TXT`, etc.).
+  - `nxdomain`: returns `NXDOMAIN` (`RCODE 3`).
+- **Rule Precedence**:
+  1. Temporary or indefinite pause state
+  2. Manual allowlist rules (exact or `*.domain.com` / include subdomains)
+  3. Manual block rules (exact or `*.domain.com` / include subdomains)
+  4. Subscribed remote blocklists
+  5. Upstream DNS forwarding (`1.1.1.1:53`, `8.8.8.8:53` by default)
+- **Blocklist Formats Supported**:
+  - Hosts files (`0.0.0.0 domain.com`, `127.0.0.1 domain.com`, `::1 domain.com`, multiple hosts per line, inline `#` comments)
+  - Plain domain lists (`ads.example.com`)
+  - Wildcards (`*.example.com`)
+  - AdGuard-style domain filters (`||example.com^`)
+- **Embedded Web UI**:
+  - **Dashboard**: KPI metrics, 60-minute stacked bar chart, top blocked domains, top clients, quick pause/resume controls.
+  - **Query Log**: Real-time filterable DNS query log with one-click **Block** / **Allow** buttons.
+  - **Blocklists**: Add custom URLs or one-click popular lists (StevenBlack, OISD Small, AdGuard DNS Filter, HaGeZi Light), toggle, refresh, or delete.
+  - **Manual Rules**: Add/toggle/delete exact or wildcard allow and block rules.
+  - **Settings & Test**: Configure upstream DNS servers, blocking mode, cache toggle/flush, auto-refresh interval, and test any domain live.
+
+## Quick Start
+
+### Development / Unprivileged Port (`:5300`)
+
+```bash
+go run ./cmd/void
+```
+
+Then open `http://localhost:8080` in your browser.
+
+Test DNS resolution with `dig`:
+
+```bash
+dig @127.0.0.1 -p 5300 example.com
+```
+
+### Build Single Binary
+
+```bash
+go build -o void ./cmd/void
+./void -dns-addr :5300 -http-addr :8080 -data-dir ./data
+```
+
+### Running on Standard DNS Port (`:53`)
+
+Binding port `53` requires elevated privileges:
+
+- **macOS**:
+  ```bash
+  sudo ./void -dns-addr :53 -http-addr :8080 -data-dir ./data
+  ```
+- **Linux** (grant bind capability without full root):
+  ```bash
+  sudo setcap 'cap_net_bind_service=+ep' ./void
+  ./void -dns-addr :53 -http-addr :8080 -data-dir ./data
+  ```
+
+### CLI Flags & Environment Variables
+
+| Flag | Env Var | Default | Description |
+|---|---|---|---|
+| `-dns-addr` | `VOID_DNS_ADDR` | `:5300` | UDP & TCP DNS listen address |
+| `-http-addr` | `VOID_HTTP_ADDR` | `:8080` | Web UI & API listen address |
+| `-data-dir` | `VOID_DATA_DIR` | `./data` | Directory for the SQLite database (`void.db`) |
+
+## Configuring Devices or Router
+
+1. Point your device's DNS settings (or your router's DHCP DNS server option) to the LAN IP address of the machine running Void (on port `53`).
+2. Ensure the machine running Void uses a static LAN IP and that port `53` (UDP & TCP) is allowed through your local firewall.
+
+## Running Tests
+
+```bash
+go vet ./...
+go test -race -v ./...
+```

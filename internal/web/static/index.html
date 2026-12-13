@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Void — Network DNS Ad &amp; Tracker Blocker</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          <path d="M9 12l2 2 4-4"></path>
+        </svg>
+        <div>
+          <span class="brand-title">Void</span>
+          <span class="brand-sub">Network DNS Filter</span>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <span class="dns-chip" title="DNS Listen Address">
+          <span class="chip-label">DNS</span>
+          <code id="dns-addr-badge">:5300</code>
+        </span>
+
+        <span id="status-pill" class="status-pill status-active">
+          <span class="status-dot"></span>
+          <span id="status-text">Protection Active</span>
+        </span>
+
+        <div class="pause-menu-wrap">
+          <select id="pause-select" class="select-compact" aria-label="Protection controls">
+            <option value="">Pause / Resume...</option>
+            <option value="5">Pause for 5 minutes</option>
+            <option value="15">Pause for 15 minutes</option>
+            <option value="60">Pause for 1 hour</option>
+            <option value="indefinite">Pause indefinitely</option>
+            <option value="resume">Resume protection</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Main navigation">
+      <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
+      <button class="nav-tab" data-tab="logs">Query Log</button>
+      <button class="nav-tab" data-tab="blocklists">Blocklists</button>
+      <button class="nav-tab" data-tab="rules">Manual Rules</button>
+      <button class="nav-tab" data-tab="settings">Settings &amp; Test</button>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- Dashboard Tab -->
+    <section id="tab-dashboard" class="tab-panel active">
+      <div class="kpi-grid">
+        <article class="kpi-card">
+          <div class="kpi-label">Total Queries</div>
+          <div id="kpi-total" class="kpi-value">0</div>
+          <div class="kpi-sub">All recorded DNS requests</div>
+        </article>
+        <article class="kpi-card kpi-danger">
+          <div class="kpi-label">Queries Blocked</div>
+          <div class="kpi-row">
+            <span id="kpi-blocked" class="kpi-value">0</span>
+            <span id="kpi-block-pct" class="kpi-badge">0.0%</span>
+          </div>
+          <div class="kpi-sub">Blocked by lists &amp; rules</div>
+        </article>
+        <article class="kpi-card kpi-accent">
+          <div class="kpi-label">Domains on Blocklists</div>
+          <div id="kpi-domains" class="kpi-value">0</div>
+          <div class="kpi-sub">Unique active blocked entries</div>
+        </article>
+        <article class="kpi-card kpi-success">
+          <div class="kpi-label">Cache Hit Rate</div>
+          <div class="kpi-row">
+            <span id="kpi-cache-rate" class="kpi-value">0.0%</span>
+            <span id="kpi-latency" class="kpi-badge muted">0.0 ms</span>
+          </div>
+          <div class="kpi-sub"><span id="kpi-cache-entries">0</span> cached entries</div>
+        </article>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Queries Over Last 60 Minutes</h2>
+            <p class="card-sub">Per-minute breakdown of allowed/cached vs blocked DNS queries</p>
+          </div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch swatch-allowed"></span>Allowed / Cached</span>
+            <span class="legend-item"><span class="swatch swatch-blocked"></span>Blocked</span>
+          </div>
+        </div>
+        <div id="timeline-chart" class="chart-wrap"></div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h2>Top Blocked Domains</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Domain</th><th class="num">Hits</th></tr>
+              </thead>
+              <tbody id="top-blocked-body">
+                <tr><td colspan="2" class="empty">No blocked queries yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Top Clients</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Client IP</th><th class="num">Queries</th></tr>
+              </thead>
+              <tbody id="top-clients-body">
+                <tr><td colspan="2" class="empty">No client activity yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Query Log Tab -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="card">
+        <div class="toolbar">
+          <div class="filter-pills" id="log-status-pills">
+            <button class="pill active" data-status="all">All</button>
+            <button class="pill" data-status="blocked">Blocked</button>
+            <button class="pill" data-status="allowed">Allowed</button>
+            <button class="pill" data-status="cached">Cached</button>
+          </div>
+          <div class="toolbar-right">
+            <input id="log-search" type="search" class="input-sm" placeholder="Filter domain, client, source..." />
+            <label class="toggle-inline">
+              <input id="log-autorefresh" type="checkbox" checked />
+              <span>Live (2s)</span>
+            </label>
+            <button id="btn-refresh-logs" class="btn btn-secondary btn-sm">Refresh</button>
+            <button id="btn-clear-logs" class="btn btn-danger btn-sm">Clear Log</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Client</th>
+                <th>Domain</th>
+                <th>Type</th>
+                <th>Status</th>
+                <th>Reason / Source</th>
+                <th class="num">Latency</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="logs-body">
+              <tr><td colspan="8" class="empty">No DNS queries recorded yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Blocklists Tab -->
+    <section id="tab-blocklists" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Add Blocklist Subscription</h2>
+            <p class="card-sub">Supports hosts files (<code>0.0.0.0 domain</code>), plain domain lists, wildcards, and AdGuard <code>||domain^</code> lists</p>
+          </div>
+          <button id="btn-update-all" class="btn btn-secondary">Update All Lists</button>
+        </div>
+        <form id="form-add-blocklist" class="inline-form">
+          <input id="bl-name" type="text" placeholder="List name (e.g. StevenBlack Hosts)" required />
+          <input id="bl-url" type="url" placeholder="https://..." required class="grow" />
+          <button type="submit" class="btn btn-primary">Add &amp; Fetch</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Quick Add Popular Lists</h2>
+            <p class="card-sub">One-click curated community blocklists</p>
+          </div>
+        </div>
+        <div id="presets-grid" class="presets-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Configured Blocklists</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Enabled</th>
+                <th>Name</th>
+                <th>URL</th>
+                <th class="num">Domains</th>
+                <th>Last Updated</th>
+                <th class="num">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="blocklists-body">
+              <tr><td colspan="6" class="empty">No blocklists configured yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Manual Rules Tab -->
+    <section id="tab-rules" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Add Manual Rule</h2>
+            <p class="card-sub">Manual allow rules always take precedence over manual blocks and subscribed blocklists</p>
+          </div>
+        </div>
+        <form id="form-add-rule" class="rule-form">
+          <input id="rule-domain" type="text" placeholder="ads.example.com or *.example.com" required class="grow" />
+          <select id="rule-type">
+            <option value="block">Block</option>
+            <option value="allow">Allow (Whitelist)</option>
+          </select>
+          <label class="toggle-inline">
+            <input id="rule-subdomains" type="checkbox" />
+            <span>Include subdomains</span>
+          </label>
+          <input id="rule-comment" type="text" placeholder="Optional comment" />
+          <button type="submit" class="btn btn-primary">Add Rule</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="toolbar">
+          <div class="filter-pills" id="rule-type-pills">
+            <button class="pill active" data-type="all">All</button>
+            <button class="pill" data-type="block">Block</button>
+            <button class="pill" data-type="allow">Allow</button>
+          </div>
+          <div class="toolbar-right">
+            <input id="rule-search" type="search" class="input-sm" placeholder="Search domain or comment..." />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Enabled</th>
+                <th>Type</th>
+                <th>Domain</th>
+                <th>Subdomains</th>
+                <th>Comment</th>
+                <th class="num">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="rules-body">
+              <tr><td colspan="6" class="empty">No manual rules added yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings & Test Tab -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>DNS &amp; Blocking Settings</h2>
+              <p class="card-sub">Changes flush the response cache automatically</p>
+            </div>
+          </div>
+          <form id="form-settings" class="stack-form">
+            <div class="field">
+              <label for="set-upstreams">Upstream DNS Servers (one per line or comma-separated)</label>
+              <textarea id="set-upstreams" rows="3" placeholder="1.1.1.1:53&#10;8.8.8.8:53"></textarea>
+            </div>
+
+            <div class="field">
+              <label for="set-blockmode">Blocking Response Mode</label>
+              <select id="set-blockmode">
+                <option value="null">NULL IP (0.0.0.0 / :: / NODATA) — Recommended</option>
+                <option value="nxdomain">NXDOMAIN (RCODE 3)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="set-refresh">Blocklist Auto-Refresh Interval (hours, 1–168)</label>
+              <input id="set-refresh" type="number" min="1" max="168" value="24" />
+            </div>
+
+            <div class="field-row">
+              <label class="toggle-inline">
+                <input id="set-cache" type="checkbox" checked />
+                <span>Enable in-memory DNS response cache</span>
+              </label>
+              <button type="button" id="btn-flush-cache" class="btn btn-secondary btn-sm">Flush Cache</button>
+            </div>
+
+            <div>
+              <button type="submit" class="btn btn-primary">Save Settings</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Domain Test Tool</h2>
+              <p class="card-sub">Check which rule or blocklist matches a domain, with optional live DNS lookup</p>
+            </div>
+          </div>
+          <form id="form-test-domain" class="stack-form">
+            <div class="field">
+              <label for="test-domain-input">Domain Name</label>
+              <input id="test-domain-input" type="text" placeholder="doubleclick.net" required />
+            </div>
+            <div class="field-row">
+              <select id="test-qtype">
+                <option value="A">A</option>
+                <option value="AAAA">AAAA</option>
+                <option value="HTTPS">HTTPS</option>
+                <option value="TXT">TXT</option>
+                <option value="MX">MX</option>
+                <option value="CNAME">CNAME</option>
+              </select>
+              <label class="toggle-inline">
+                <input id="test-resolve" type="checkbox" checked />
+                <span>Perform live DNS resolution</span>
+              </label>
+            </div>
+            <div>
+              <button type="submit" class="btn btn-primary">Test Domain</button>
+            </div>
+          </form>
+
+          <div id="test-result" class="test-result hidden"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

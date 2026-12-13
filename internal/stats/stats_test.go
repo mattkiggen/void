@@ -1,0 +1,179 @@
+package stats
+
+import (
+	"database/sql"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+func openTestDB(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	db.SetConnMaxIdleTime(0)
+	return db
+}
+
+func TestCollectorSQLitePersistenceAndQueries(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "void.db")
+	db := openTestDB(t, dbPath)
+	c, err := New(db)
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("New: %v", err)
+	}
+
+	now := time.Now().UTC()
+
+	c.Record(QueryEntry{Timestamp: now, ClientIP: "192.168.1.10", Domain: "ads.test", QType: "A", Status: StatusBlocked, Reason: "block_list", Source: "StevenBlack", DurationMs: 0.2})
+	c.Record(QueryEntry{Timestamp: now, ClientIP: "192.168.1.10", Domain: "ads.test", QType: "A", Status: StatusBlocked, Reason: "block_list", Source: "StevenBlack", DurationMs: 0.2})
+	c.Record(QueryEntry{Timestamp: now, ClientIP: "192.168.1.11", Domain: "golang.org", QType: "A", Status: StatusAllowed, Reason: "default", DurationMs: 12.0})
+	c.Record(QueryEntry{Timestamp: now, ClientIP: "192.168.1.11", Domain: "golang.org", QType: "A", Status: StatusCached, Reason: "cache", DurationMs: 0.4})
+	c.Record(QueryEntry{Timestamp: now, ClientIP: "192.168.1.12", Domain: "100%_literal.test", QType: "A", Status: StatusAllowed, Reason: "default", Source: "1.1.1.1:53", DurationMs: 5.0})
+
+	sum, err := c.Summary()
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if sum.TotalQueries != 5 || sum.BlockedQueries != 2 || sum.AllowedQueries != 2 || sum.CachedQueries != 1 {
+		t.Fatalf("unexpected summary totals: %+v", sum)
+	}
+	if sum.BlockPercentage != 40 {
+		t.Fatalf("expected 40%% block percentage, got %v", sum.BlockPercentage)
+	}
+	if len(sum.Timeline) != timelineMinutes {
+		t.Fatalf("expected %d timeline buckets, got %d", timelineMinutes, len(sum.Timeline))
+	}
+	lastBucket := sum.Timeline[len(sum.Timeline)-1]
+	if lastBucket.Blocked != 2 || lastBucket.Allowed != 3 {
+		t.Fatalf("unexpected last timeline bucket: %+v", lastBucket)
+	}
+	if len(sum.TopBlocked) != 1 || sum.TopBlocked[0].Name != "ads.test" || sum.TopBlocked[0].Count != 2 {
+		t.Fatalf("unexpected top blocked: %+v", sum.TopBlocked)
+	}
+	if len(sum.TopClients) != 3 || sum.TopClients[0].Name != "192.168.1.10" {
+		t.Fatalf("unexpected top clients: %+v", sum.TopClients)
+	}
+
+	// Filtering & newest-first order.
+	blockedLogs, err := c.QueryLogs(50, StatusBlocked, "")
+	if err != nil {
+		t.Fatalf("QueryLogs blocked: %v", err)
+	}
+	if len(blockedLogs) != 2 {
+		t.Fatalf("expected 2 blocked logs, got %d", len(blockedLogs))
+	}
+	searchLogs, err := c.QueryLogs(50, "all", "GOLANG")
+	if err != nil {
+		t.Fatalf("QueryLogs search: %v", err)
+	}
+	if len(searchLogs) != 2 || searchLogs[0].Status != StatusCached {
+		t.Fatalf("unexpected search logs: %+v", searchLogs)
+	}
+
+	// Literal search matching with SQL wildcard chars ('%' and '_').
+	literalLogs, err := c.QueryLogs(50, "all", "%_literal")
+	if err != nil {
+		t.Fatalf("QueryLogs literal wildcard search: %v", err)
+	}
+	if len(literalLogs) != 1 || literalLogs[0].Domain != "100%_literal.test" {
+		t.Fatalf("expected exact literal match for %%_literal, got %+v", literalLogs)
+	}
+	nonMatchingPercent, err := c.QueryLogs(50, "all", "%")
+	if err != nil {
+		t.Fatalf("QueryLogs percent search: %v", err)
+	}
+	if len(nonMatchingPercent) != 1 {
+		t.Fatalf("expected only 1 log containing literal '%%', got %d", len(nonMatchingPercent))
+	}
+
+	// Unlimited retention beyond 5,000 entries.
+	const extra = 5050
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO query_logs (timestamp_unix_ns, minute_bucket, client_ip, domain, qtype, status, reason, source, duration_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	tsNano := now.UnixNano()
+	minBucket := now.Unix() / 60
+	for i := 0; i < extra; i++ {
+		if _, err := stmt.Exec(tsNano, minBucket, "127.0.0.1", fmt.Sprintf("d%d.test", i), "A", StatusAllowed, "default", "", 1.0); err != nil {
+			t.Fatalf("Exec: %v", err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Reopen DB to verify persistence and unlimited retention.
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	db2 := openTestDB(t, dbPath)
+	defer db2.Close()
+	c2, err := New(db2)
+	if err != nil {
+		t.Fatalf("reopen New: %v", err)
+	}
+
+	sum2, err := c2.Summary()
+	if err != nil {
+		t.Fatalf("Summary after reopen: %v", err)
+	}
+	if sum2.TotalQueries != 5+extra {
+		t.Fatalf("expected %d total queries persisted, got %d", 5+extra, sum2.TotalQueries)
+	}
+	latest, err := c2.QueryLogs(5, "all", "")
+	if err != nil {
+		t.Fatalf("QueryLogs latest: %v", err)
+	}
+	if len(latest) != 5 || latest[0].Domain != fmt.Sprintf("d%d.test", extra-1) {
+		t.Fatalf("unexpected latest after reopen: %+v", latest)
+	}
+	// Earlier entry is still retained (no 5,000 cap).
+	early, err := c2.QueryLogs(50, "all", "ads.test")
+	if err != nil {
+		t.Fatalf("QueryLogs early: %v", err)
+	}
+	if len(early) != 2 {
+		t.Fatalf("expected early entries to still be retained, got %d", len(early))
+	}
+
+	if err := c2.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	s, err := c2.Summary()
+	if err != nil {
+		t.Fatalf("Summary after Clear: %v", err)
+	}
+	logsAfterClear, err := c2.QueryLogs(10, "all", "")
+	if err != nil {
+		t.Fatalf("QueryLogs after Clear: %v", err)
+	}
+	if s.TotalQueries != 0 || len(logsAfterClear) != 0 {
+		t.Fatalf("expected empty stats after Clear")
+	}
+}
