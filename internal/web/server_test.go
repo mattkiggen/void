@@ -50,7 +50,7 @@ func TestWebUIAndAPIEndpoints(t *testing.T) {
 
 	// 1. Root serves index.html.
 	rr := doReq(t, h, http.MethodGet, "/", nil)
-	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte("Network DNS Filter")) {
+	if rr.Code != http.StatusOK || !bytes.Contains(rr.Body.Bytes(), []byte("Void — Network DNS Ad")) {
 		t.Fatalf("expected index.html, got code=%d", rr.Code)
 	}
 

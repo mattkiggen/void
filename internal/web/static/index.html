@@ -3,21 +3,97 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>Void — Network DNS Ad &amp; Tracker Blocker</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%231a73e8'/%3E%3Cstop offset='100%25' stop-color='%239334e6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg transform='rotate(-20 24 24)'%3E%3Cpath d='M5 24 A19 6.2 0 0 1 43 24' fill='none' stroke='url(%23g)' stroke-width='2.4' stroke-linecap='round' opacity='0.55'/%3E%3C/g%3E%3Ccircle cx='24' cy='24' r='9.5' fill='%2307080d' stroke='url(%23g)' stroke-width='1.8'/%3E%3Cg transform='rotate(-20 24 24)'%3E%3Cpath d='M5 24 A19 6.2 0 0 0 43 24' fill='none' stroke='url(%23g)' stroke-width='2.8' stroke-linecap='round'/%3E%3C/g%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=Google+Sans:ital,wght@0,400..700;1,400..700&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <script>
+    (() => {
+      try {
+        const stored = localStorage.getItem('void-theme');
+        const theme = (stored === 'light' || stored === 'dark')
+          ? stored
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch {
+        document.documentElement.dataset.theme = 'light';
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
-          <path d="M9 12l2 2 4-4"></path>
-        </svg>
-        <div>
-          <span class="brand-title">Void</span>
-          <span class="brand-sub">Network DNS Filter</span>
+        <div class="brand-mark" aria-hidden="true">
+          <svg class="brand-blackhole" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <radialGradient id="bh-halo" cx="50%" cy="50%" r="50%">
+                <stop offset="28%" stop-color="var(--bh-glow-1)" />
+                <stop offset="62%" stop-color="var(--bh-glow-2)" />
+                <stop offset="100%" stop-color="transparent" />
+              </radialGradient>
+              <linearGradient id="bh-disk-back" x1="4" y1="24" x2="44" y2="24" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="var(--bh-ring-1)" stop-opacity="0.25" />
+                <stop offset="50%" stop-color="var(--bh-ring-2)" stop-opacity="0.7" />
+                <stop offset="100%" stop-color="var(--bh-ring-3)" stop-opacity="0.25" />
+              </linearGradient>
+              <linearGradient id="bh-disk-front" x1="4" y1="24" x2="44" y2="24" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="var(--bh-ring-1)" stop-opacity="0.75" />
+                <stop offset="48%" stop-color="var(--bh-ring-3)" stop-opacity="1" />
+                <stop offset="100%" stop-color="var(--bh-ring-2)" stop-opacity="0.85" />
+              </linearGradient>
+              <linearGradient id="bh-photon" x1="14" y1="14" x2="34" y2="34" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="var(--bh-photon-1)" />
+                <stop offset="50%" stop-color="var(--bh-ring-3)" />
+                <stop offset="100%" stop-color="var(--bh-photon-2)" />
+              </linearGradient>
+              <radialGradient id="bh-core-grad" cx="50%" cy="50%" r="50%">
+                <stop offset="68%" stop-color="var(--bh-core)" />
+                <stop offset="100%" stop-color="var(--bh-core-edge)" />
+              </radialGradient>
+            </defs>
+
+            <!-- Layer 1: Ambient gravitational halo -->
+            <circle class="bh-halo" cx="24" cy="24" r="22" fill="url(#bh-halo)" />
+
+            <!-- Layer 2: Back accretion disk & upper gravitational lensing arch -->
+            <g transform="rotate(-20 24 24)">
+              <path d="M 5 24 A 19 6.2 0 0 1 43 24" stroke="url(#bh-disk-back)" stroke-width="2.6" stroke-linecap="round" opacity="0.6" />
+              <path d="M 10.5 22.8 A 13.5 11.2 0 0 1 37.5 22.8" stroke="url(#bh-photon)" stroke-width="1.2" stroke-linecap="round" opacity="0.48" />
+            </g>
+
+            <!-- Layer 3: Swirling vortex / photon arcs -->
+            <g class="bh-vortex-outer">
+              <circle cx="24" cy="24" r="13.5" stroke="url(#bh-disk-front)" stroke-width="1.05" stroke-dasharray="11 9 5 11" stroke-linecap="round" opacity="0.62" />
+            </g>
+            <g class="bh-vortex-inner">
+              <circle cx="24" cy="24" r="10.8" stroke="url(#bh-photon)" stroke-width="1.1" stroke-dasharray="7 7 3 8" stroke-linecap="round" opacity="0.78" />
+            </g>
+
+            <!-- Layer 4: Event horizon singularity & photon ring -->
+            <circle class="bh-core" cx="24" cy="24" r="8.8" fill="url(#bh-core-grad)" />
+            <circle class="bh-photon-ring" cx="24" cy="24" r="9.3" stroke="url(#bh-photon)" stroke-width="1.35" />
+
+            <!-- Layer 5: Front accretion disk & flowing plasma streak -->
+            <g transform="rotate(-20 24 24)">
+              <path d="M 5 24 A 19 6.2 0 0 0 43 24" stroke="url(#bh-disk-front)" stroke-width="4.4" stroke-linecap="round" opacity="0.28" />
+              <path d="M 5 24 A 19 6.2 0 0 0 43 24" stroke="url(#bh-disk-front)" stroke-width="2.1" stroke-linecap="round" />
+              <path class="bh-plasma-flow" d="M 5 24 A 19 6.2 0 0 0 43 24" stroke="var(--bh-ring-3)" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="10 32" />
+            </g>
+
+            <!-- Layer 6: Orbiting cosmic particles -->
+            <g class="bh-orbit-particles">
+              <circle cx="8.5" cy="18" r="1.15" fill="var(--bh-ring-3)" opacity="0.9" />
+              <circle cx="38.8" cy="15.5" r="0.9" fill="var(--bh-photon-2)" opacity="0.85" />
+              <circle cx="33.5" cy="36.2" r="0.85" fill="var(--bh-photon-1)" opacity="0.8" />
+            </g>
+          </svg>
         </div>
+        <span class="brand-title">VOID</span>
       </div>
 
       <div class="topbar-controls">
@@ -26,21 +102,30 @@
           <code id="dns-addr-badge">:5300</code>
         </span>
 
-        <span id="status-pill" class="status-pill status-active">
-          <span class="status-dot"></span>
-          <span id="status-text">Protection Active</span>
-        </span>
+        <button id="blocking-toggle" type="button" role="switch" aria-checked="true" class="blocking-toggle is-on" title="Toggle DNS blocking">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text" class="blocking-toggle-label">Blocking On</span>
+          <span class="switch-track" aria-hidden="true">
+            <span class="switch-thumb"></span>
+          </span>
+        </button>
 
-        <div class="pause-menu-wrap">
-          <select id="pause-select" class="select-compact" aria-label="Protection controls">
-            <option value="">Pause / Resume...</option>
-            <option value="5">Pause for 5 minutes</option>
-            <option value="15">Pause for 15 minutes</option>
-            <option value="60">Pause for 1 hour</option>
-            <option value="indefinite">Pause indefinitely</option>
-            <option value="resume">Resume protection</option>
-          </select>
-        </div>
+        <button id="btn-theme-toggle" type="button" class="icon-btn" aria-label="Toggle color theme" title="Toggle light/dark mode">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
       </div>
     </div>
 
@@ -57,26 +142,58 @@
     <!-- Dashboard Tab -->
     <section id="tab-dashboard" class="tab-panel active">
       <div class="kpi-grid">
-        <article class="kpi-card">
-          <div class="kpi-label">Total Queries</div>
+        <article class="kpi-card kpi-total">
+          <div class="kpi-head">
+            <div class="kpi-label">Total Queries</div>
+            <div id="kpi-sparkline" class="kpi-sparkline" aria-hidden="true"></div>
+          </div>
           <div id="kpi-total" class="kpi-value">0</div>
           <div class="kpi-sub">All recorded DNS requests</div>
         </article>
+
         <article class="kpi-card kpi-danger">
-          <div class="kpi-label">Queries Blocked</div>
+          <div class="kpi-head">
+            <div class="kpi-label">Queries Blocked</div>
+          </div>
           <div class="kpi-row">
             <span id="kpi-blocked" class="kpi-value">0</span>
             <span id="kpi-block-pct" class="kpi-badge">0.0%</span>
           </div>
+          <div class="kpi-meter" aria-hidden="true">
+            <div id="kpi-block-bar" class="kpi-meter-fill"></div>
+          </div>
           <div class="kpi-sub">Blocked by lists &amp; rules</div>
         </article>
+
         <article class="kpi-card kpi-accent">
-          <div class="kpi-label">Domains on Blocklists</div>
+          <div class="kpi-head">
+            <div class="kpi-label">Domains on Blocklists</div>
+            <span class="kpi-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                <path d="M8 11h8"></path>
+                <path d="M8 15h5"></path>
+              </svg>
+            </span>
+          </div>
           <div id="kpi-domains" class="kpi-value">0</div>
           <div class="kpi-sub">Unique active blocked entries</div>
         </article>
+
         <article class="kpi-card kpi-success">
-          <div class="kpi-label">Cache Hit Rate</div>
+          <div class="kpi-head">
+            <div class="kpi-label">Cache Hit Rate</div>
+            <svg class="kpi-ring" viewBox="0 0 44 44" width="44" height="44" aria-hidden="true">
+              <defs>
+                <linearGradient id="kpi-ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="var(--grad-success-1)" />
+                  <stop offset="100%" stop-color="var(--grad-success-2)" />
+                </linearGradient>
+              </defs>
+              <circle class="kpi-ring-track" cx="22" cy="22" r="17" fill="none" stroke-width="4"></circle>
+              <circle id="kpi-cache-ring-progress" class="kpi-ring-progress" cx="22" cy="22" r="17" fill="none" stroke="url(#kpi-ring-grad)" stroke-width="4" stroke-linecap="round" stroke-dasharray="106.814" stroke-dashoffset="106.814" transform="rotate(-90 22 22)"></circle>
+            </svg>
+          </div>
           <div class="kpi-row">
             <span id="kpi-cache-rate" class="kpi-value">0.0%</span>
             <span id="kpi-latency" class="kpi-badge muted">0.0 ms</span>
@@ -85,18 +202,36 @@
         </article>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2>Queries Over Last 60 Minutes</h2>
-            <p class="card-sub">Per-minute breakdown of allowed/cached vs blocked DNS queries</p>
+      <div class="charts-grid">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Queries Over Last 60 Minutes</h2>
+              <p class="card-sub">Per-minute breakdown of allowed/cached vs blocked DNS queries</p>
+            </div>
+            <div class="chart-controls">
+              <div class="legend">
+                <span class="legend-item"><span class="swatch swatch-allowed"></span>Allowed / Cached</span>
+                <span class="legend-item"><span class="swatch swatch-blocked"></span>Blocked</span>
+              </div>
+              <div id="chart-mode-toggle" class="segmented-control" role="group" aria-label="Chart display mode">
+                <button type="button" class="seg-btn active" data-chart-mode="area">Area</button>
+                <button type="button" class="seg-btn" data-chart-mode="bars">Bars</button>
+              </div>
+            </div>
           </div>
-          <div class="legend">
-            <span class="legend-item"><span class="swatch swatch-allowed"></span>Allowed / Cached</span>
-            <span class="legend-item"><span class="swatch swatch-blocked"></span>Blocked</span>
-          </div>
+          <div id="timeline-chart" class="chart-wrap"></div>
         </div>
-        <div id="timeline-chart" class="chart-wrap"></div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Query Breakdown</h2>
+              <p class="card-sub">All-time distribution — click a category to inspect</p>
+            </div>
+          </div>
+          <div id="breakdown-chart" class="breakdown-wrap"></div>
+        </div>
       </div>
 
       <div class="two-col">
@@ -143,6 +278,7 @@
             <button class="pill" data-status="blocked">Blocked</button>
             <button class="pill" data-status="allowed">Allowed</button>
             <button class="pill" data-status="cached">Cached</button>
+            <button class="pill" data-status="error">Errors</button>
           </div>
           <div class="toolbar-right">
             <input id="log-search" type="search" class="input-sm" placeholder="Filter domain, client, source..." />

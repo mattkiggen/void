@@ -1,4 +1,23 @@
 (() => {
+  const CHART_MODE_KEY = 'void-chart-mode';
+  const THEME_KEY = 'void-theme';
+  const RING_RADIUS = 17;
+  const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+  const DONUT_RADIUS = 64;
+  const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
+
+  const prefersReducedMotion = () =>
+    Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+  function loadStoredChartMode() {
+    try {
+      const m = localStorage.getItem(CHART_MODE_KEY);
+      return m === 'bars' || m === 'area' ? m : 'area';
+    } catch {
+      return 'area';
+    }
+  }
+
   const state = {
     activeTab: 'dashboard',
     logStatus: 'all',
@@ -11,7 +30,106 @@
     pausedUntil: null,
     protectionEnabled: true,
     pollTimer: null,
+    pointerDownNode: null,
+    chartMode: loadStoredChartMode(),
+    lastTimelineBuckets: [],
+    kpiValues: {},
+    kpiRafs: {},
   };
+
+  // Theme management
+  function getPreferredTheme() {
+    try {
+      const stored = localStorage.getItem(THEME_KEY);
+      if (stored === 'light' || stored === 'dark') return stored;
+    } catch {
+      // ignore storage access issues
+    }
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+    return 'light';
+  }
+
+  function applyTheme(theme, persist = false) {
+    const resolved = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = resolved;
+    const btn = document.getElementById('btn-theme-toggle');
+    if (btn) {
+      const nextLabel = resolved === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+      btn.setAttribute('aria-label', nextLabel);
+      btn.setAttribute('title', nextLabel);
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_KEY, resolved);
+      } catch {
+        // ignore storage access issues
+      }
+    }
+  }
+
+  function initTheme() {
+    applyTheme(getPreferredTheme(), false);
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const onChange = (e) => {
+        try {
+          const stored = localStorage.getItem(THEME_KEY);
+          if (stored === 'light' || stored === 'dark') return;
+        } catch {
+          // ignore
+        }
+        applyTheme(e.matches ? 'dark' : 'light', false);
+      };
+      if (mq.addEventListener) {
+        mq.addEventListener('change', onChange);
+      }
+    }
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    state.pointerDownNode = e.target;
+  });
+  document.addEventListener('pointerup', () => {
+    state.pointerDownNode = null;
+  });
+  document.addEventListener('pointercancel', () => {
+    state.pointerDownNode = null;
+  });
+
+  function shouldPreserveSelection(container) {
+    if (!container) return false;
+    if (state.pointerDownNode && container.contains(state.pointerDownNode)) {
+      return true;
+    }
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      return false;
+    }
+    return container.contains(sel.anchorNode) || container.contains(sel.focusNode);
+  }
+
+  async function copyText(text) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      showToast(`Copied ${text}`, 'success');
+    } catch {
+      showToast('Failed to copy to clipboard', 'error');
+    }
+  }
 
   function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -29,6 +147,7 @@
     el.className = `toast toast-${kind}`;
     el.textContent = message;
     container.appendChild(el);
+    setTimeout(() => el.classList.add('toast-out'), 3200);
     setTimeout(() => el.remove(), 3500);
   }
 
@@ -63,24 +182,59 @@
     return d.toLocaleString();
   }
 
-  function updateProtectionUI(enabled, pausedUntil) {
-    state.protectionEnabled = enabled;
-    state.pausedUntil = pausedUntil;
-    const pill = document.getElementById('status-pill');
-    const text = document.getElementById('status-text');
-    if (enabled) {
-      pill.className = 'status-pill status-active';
-      text.textContent = 'Protection Active';
-    } else {
-      pill.className = 'status-pill status-paused';
-      if (pausedUntil) {
-        const diffSec = Math.max(0, Math.round((new Date(pausedUntil).getTime() - Date.now()) / 1000));
-        const mins = Math.floor(diffSec / 60);
-        const secs = diffSec % 60;
-        text.textContent = `Paused (${mins}m ${String(secs).padStart(2, '0')}s)`;
+  function animateMetric(elId, target, formatter) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    const nextVal = Number(target || 0);
+    const hasPrev = Object.prototype.hasOwnProperty.call(state.kpiValues, elId);
+    const prevVal = hasPrev ? state.kpiValues[elId] : 0;
+
+    if (hasPrev && Math.abs(prevVal - nextVal) < 0.001) {
+      return;
+    }
+
+    if (state.kpiRafs[elId]) {
+      cancelAnimationFrame(state.kpiRafs[elId]);
+      delete state.kpiRafs[elId];
+    }
+
+    state.kpiValues[elId] = nextVal;
+
+    if (prefersReducedMotion() || (!hasPrev && nextVal === 0)) {
+      el.textContent = formatter(nextVal);
+      return;
+    }
+
+    const duration = 420;
+    const start = performance.now();
+
+    function step(now) {
+      const progress = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const current = prevVal + (nextVal - prevVal) * eased;
+      el.textContent = formatter(progress < 1 ? current : nextVal);
+      if (progress < 1) {
+        state.kpiRafs[elId] = requestAnimationFrame(step);
       } else {
-        text.textContent = 'Paused Indefinitely';
+        delete state.kpiRafs[elId];
       }
+    }
+
+    state.kpiRafs[elId] = requestAnimationFrame(step);
+  }
+
+  function updateProtectionUI(enabled) {
+    const isOn = Boolean(enabled);
+    state.protectionEnabled = isOn;
+    const toggle = document.getElementById('blocking-toggle');
+    const text = document.getElementById('status-text');
+    if (toggle) {
+      toggle.classList.toggle('is-on', isOn);
+      toggle.classList.toggle('is-off', !isOn);
+      toggle.setAttribute('aria-checked', String(isOn));
+    }
+    if (text) {
+      text.textContent = isOn ? 'Blocking On' : 'Blocking Off';
     }
   }
 
@@ -88,7 +242,7 @@
     try {
       const data = await api('/api/status');
       document.getElementById('dns-addr-badge').textContent = data.dns_addr || ':5300';
-      updateProtectionUI(data.protection_enabled, data.paused_until);
+      updateProtectionUI(data.protection_enabled);
     } catch (err) {
       console.error(err);
     }
@@ -98,53 +252,192 @@
     try {
       const data = await api('/api/stats');
       const sum = data.summary || {};
-      updateProtectionUI(data.protection_enabled, data.paused_until);
+      updateProtectionUI(data.protection_enabled);
 
-      document.getElementById('kpi-total').textContent = formatNumber(sum.total_queries);
-      document.getElementById('kpi-blocked').textContent = formatNumber(sum.blocked_queries);
-      document.getElementById('kpi-block-pct').textContent = `${Number(sum.block_percentage || 0).toFixed(1)}%`;
-      document.getElementById('kpi-domains').textContent = formatNumber(data.blocked_domains_count);
-      document.getElementById('kpi-cache-rate').textContent = `${Number(sum.cache_hit_rate || 0).toFixed(1)}%`;
-      document.getElementById('kpi-latency').textContent = `${Number(sum.avg_latency_ms || 0).toFixed(1)} ms`;
-      document.getElementById('kpi-cache-entries').textContent = formatNumber(data.cache_entries);
+      const totalQueries = Number(sum.total_queries || 0);
+      const blockedQueries = Number(sum.blocked_queries || 0);
+      const blockPct = Number(sum.block_percentage || 0);
+      const blockedDomains = Number(data.blocked_domains_count || 0);
+      const cacheRate = Number(sum.cache_hit_rate || 0);
+      const latencyMs = Number(sum.avg_latency_ms || 0);
+      const cacheEntries = Number(data.cache_entries || 0);
 
-      renderTimelineChart(sum.timeline || []);
-      renderCountTable('top-blocked-body', sum.top_blocked || [], 'No blocked queries yet');
-      renderCountTable('top-clients-body', sum.top_clients || [], 'No client activity yet');
+      animateMetric('kpi-total', totalQueries, v => formatNumber(Math.round(v)));
+      animateMetric('kpi-blocked', blockedQueries, v => formatNumber(Math.round(v)));
+      animateMetric('kpi-block-pct', blockPct, v => `${v.toFixed(1)}%`);
+      animateMetric('kpi-domains', blockedDomains, v => formatNumber(Math.round(v)));
+      animateMetric('kpi-cache-rate', cacheRate, v => `${v.toFixed(1)}%`);
+      animateMetric('kpi-latency', latencyMs, v => `${v.toFixed(1)} ms`);
+      animateMetric('kpi-cache-entries', cacheEntries, v => formatNumber(Math.round(v)));
+
+      const blockBar = document.getElementById('kpi-block-bar');
+      if (blockBar) {
+        blockBar.style.width = `${Math.min(100, Math.max(0, blockPct)).toFixed(1)}%`;
+      }
+
+      const ringProg = document.getElementById('kpi-cache-ring-progress');
+      if (ringProg) {
+        const clamped = Math.min(100, Math.max(0, cacheRate));
+        ringProg.style.strokeDasharray = String(RING_CIRCUMFERENCE.toFixed(3));
+        ringProg.style.strokeDashoffset = String((RING_CIRCUMFERENCE * (1 - clamped / 100)).toFixed(3));
+      }
+
+      const timeline = sum.timeline || [];
+      state.lastTimelineBuckets = timeline;
+      renderKpiSparkline(timeline);
+      renderTimelineChart(timeline);
+      renderBreakdownChart(sum);
+      renderCountTable('top-blocked-body', sum.top_blocked || [], 'No blocked queries yet', 'blocked');
+      renderCountTable('top-clients-body', sum.top_clients || [], 'No client activity yet', 'clients');
     } catch (err) {
       console.error(err);
     }
   }
 
-  function renderCountTable(tbodyId, items, emptyMsg) {
+  function openLogsWithStatus(status) {
+    const target = status || 'all';
+    state.logStatus = target;
+    document.querySelectorAll('#log-status-pills .pill').forEach(p => {
+      p.classList.toggle('active', p.dataset.status === target);
+    });
+    switchTab('logs');
+  }
+
+  function buildMonotonePath(points) {
+    if (!points.length) return '';
+    if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    const n = points.length;
+    const dx = new Array(n - 1);
+    const dy = new Array(n - 1);
+    const slopes = new Array(n - 1);
+    for (let i = 0; i < n - 1; i++) {
+      dx[i] = points[i + 1].x - points[i].x;
+      dy[i] = points[i + 1].y - points[i].y;
+      slopes[i] = dx[i] !== 0 ? dy[i] / dx[i] : 0;
+    }
+
+    const tangents = new Array(n);
+    tangents[0] = slopes[0];
+    tangents[n - 1] = slopes[n - 2];
+    for (let i = 1; i < n - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        tangents[i] = 0;
+      } else {
+        const w1 = 2 * dx[i] + dx[i - 1];
+        const w2 = dx[i] + 2 * dx[i - 1];
+        tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+      }
+    }
+
+    let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
+    for (let i = 0; i < n - 1; i++) {
+      const h = dx[i] / 3;
+      const cp1x = points[i].x + h;
+      const cp1y = points[i].y + tangents[i] * h;
+      const cp2x = points[i + 1].x - h;
+      const cp2y = points[i + 1].y - tangents[i + 1] * h;
+      d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${points[i + 1].x.toFixed(1)} ${points[i + 1].y.toFixed(1)}`;
+    }
+    return d;
+  }
+
+  function renderKpiSparkline(buckets) {
+    const el = document.getElementById('kpi-sparkline');
+    if (!el) return;
+    const slice = buckets.slice(-20);
+    const totals = slice.map(b => Number(b.allowed || 0) + Number(b.blocked || 0));
+    const sig = JSON.stringify(totals);
+    if (el.dataset.sig === sig) return;
+    el.dataset.sig = sig;
+
+    if (totals.length < 2) {
+      el.innerHTML = '';
+      return;
+    }
+
+    const w = 84;
+    const h = 26;
+    const maxVal = Math.max(...totals, 1);
+    const pts = totals.map((val, idx) => ({
+      x: (idx / (totals.length - 1)) * w,
+      y: h - 3 - (val / maxVal) * (h - 6),
+    }));
+
+    const linePath = buildMonotonePath(pts);
+    const areaPath = `${linePath} L ${w.toFixed(1)} ${h} L 0 ${h} Z`;
+
+    el.innerHTML = `
+      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="kpi-spark-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--grad-allowed-1)" stop-opacity="0.32" />
+            <stop offset="100%" stop-color="var(--grad-allowed-1)" stop-opacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d="${areaPath}" fill="url(#kpi-spark-grad)"></path>
+        <path d="${linePath}" fill="none" stroke="var(--grad-allowed-1)" stroke-width="1.75" stroke-linecap="round"></path>
+      </svg>
+    `;
+  }
+
+  function renderCountTable(tbodyId, items, emptyMsg, barKind = 'clients') {
     const tbody = document.getElementById(tbodyId);
+    if (shouldPreserveSelection(tbody)) return;
+    const sig = JSON.stringify(items);
+    if (tbody.dataset.sig === sig) return;
+    tbody.dataset.sig = sig;
     if (!items.length) {
       tbody.innerHTML = `<tr><td colspan="2" class="empty">${escapeHtml(emptyMsg)}</td></tr>`;
       return;
     }
-    tbody.innerHTML = items.map(item => `
-      <tr>
-        <td class="mono truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</td>
-        <td class="num">${formatNumber(item.count)}</td>
-      </tr>
-    `).join('');
+    const maxCount = Math.max(...items.map(i => Number(i.count || 0)), 1);
+    tbody.innerHTML = items.map(item => {
+      const pct = Math.max(4, Math.round((Number(item.count || 0) / maxCount) * 100));
+      return `
+        <tr>
+          <td class="mono">
+            <div class="rank-cell">
+              <div class="domain-cell">
+                <span class="truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+                <button type="button" class="copy-btn" data-copy="${escapeHtml(item.name)}" title="Copy" aria-label="Copy ${escapeHtml(item.name)}">Copy</button>
+              </div>
+              <div class="rank-bar-track" aria-hidden="true">
+                <div class="rank-bar-fill rank-bar-${escapeHtml(barKind)}" style="width:${pct}%"></div>
+              </div>
+            </div>
+          </td>
+          <td class="num">${formatNumber(item.count)}</td>
+        </tr>
+      `;
+    }).join('');
   }
 
   function renderTimelineChart(buckets) {
     const container = document.getElementById('timeline-chart');
+    if (!container) return;
     if (!buckets.length) {
+      container.dataset.sig = '';
       container.innerHTML = '<div class="empty">No timeline data</div>';
       return;
     }
 
-    const width = 960;
-    const height = 190;
-    const padLeft = 36;
-    const padRight = 10;
-    const padTop = 10;
-    const padBottom = 26;
+    const mode = state.chartMode === 'bars' ? 'bars' : 'area';
+    const sig = `${mode}:${JSON.stringify(buckets)}`;
+    if (container.dataset.sig === sig) return;
+
+    const shouldAnimate = !container.dataset.sig || container.dataset.mode !== mode;
+    container.dataset.sig = sig;
+    container.dataset.mode = mode;
+
+    const width = 820;
+    const height = 216;
+    const padLeft = 40;
+    const padRight = 14;
+    const padTop = 14;
+    const padBottom = 28;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
+    const baseY = padTop + plotH;
 
     let maxVal = 1;
     for (const b of buckets) {
@@ -153,52 +446,342 @@
     }
 
     const step = plotW / buckets.length;
-    const barW = Math.max(4, step - 3);
+    const barW = Math.max(4, step - 3.5);
 
-    const bars = buckets.map((b, i) => {
-      const allowed = b.allowed || 0;
-      const blocked = b.blocked || 0;
-      const total = allowed + blocked;
-      const x = padLeft + i * step + 1.5;
+    const defs = `
+      <defs>
+        <linearGradient id="tl-grad-allowed" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--grad-allowed-1)" stop-opacity="0.34" />
+          <stop offset="100%" stop-color="var(--grad-allowed-2)" stop-opacity="0.02" />
+        </linearGradient>
+        <linearGradient id="tl-grad-blocked" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--grad-blocked-1)" stop-opacity="0.38" />
+          <stop offset="100%" stop-color="var(--grad-blocked-2)" stop-opacity="0.04" />
+        </linearGradient>
+        <linearGradient id="tl-bar-allowed" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--grad-allowed-2)" />
+          <stop offset="100%" stop-color="var(--grad-allowed-1)" stop-opacity="0.82" />
+        </linearGradient>
+        <linearGradient id="tl-bar-blocked" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--grad-blocked-2)" />
+          <stop offset="100%" stop-color="var(--grad-blocked-1)" stop-opacity="0.88" />
+        </linearGradient>
+      </defs>
+    `;
 
-      const allowedH = (allowed / maxVal) * plotH;
-      const blockedH = (blocked / maxVal) * plotH;
-      const allowedY = padTop + plotH - allowedH;
-      const blockedY = allowedY - blockedH;
-
-      const title = `${b.label} — Allowed/Cached: ${allowed}, Blocked: ${blocked}`;
-      let rects = '';
-      if (allowedH > 0) {
-        rects += `<rect x="${x.toFixed(1)}" y="${allowedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${allowedH.toFixed(1)}" fill="#38bdf8" rx="1.5"><title>${escapeHtml(title)}</title></rect>`;
-      }
-      if (blockedH > 0) {
-        rects += `<rect x="${x.toFixed(1)}" y="${blockedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${blockedH.toFixed(1)}" fill="#ef4444" rx="1.5"><title>${escapeHtml(title)}</title></rect>`;
-      }
-      if (total === 0) {
-        rects += `<rect x="${x.toFixed(1)}" y="${(padTop + plotH - 1).toFixed(1)}" width="${barW.toFixed(1)}" height="1" fill="#334155"><title>${escapeHtml(title)}</title></rect>`;
-      }
-      return rects;
-    }).join('');
+    const midVal = Math.round(maxVal / 2);
+    const gridLines = `
+      <text x="${padLeft - 8}" y="${padTop + 4}" fill="var(--muted)" font-size="11" text-anchor="end">${formatNumber(maxVal)}</text>
+      <text x="${padLeft - 8}" y="${padTop + plotH / 2 + 4}" fill="var(--muted)" font-size="11" text-anchor="end">${formatNumber(midVal)}</text>
+      <text x="${padLeft - 8}" y="${baseY + 4}" fill="var(--muted)" font-size="11" text-anchor="end">0</text>
+      <line x1="${padLeft}" y1="${padTop}" x2="${width - padRight}" y2="${padTop}" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
+      <line x1="${padLeft}" y1="${padTop + plotH / 2}" x2="${width - padRight}" y2="${padTop + plotH / 2}" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
+      <line x1="${padLeft}" y1="${baseY}" x2="${width - padRight}" y2="${baseY}" stroke="var(--chart-baseline)" />
+    `;
 
     const labelIndices = [0, 15, 30, 45, buckets.length - 1];
     const xLabels = labelIndices
       .filter(idx => idx >= 0 && idx < buckets.length)
       .map(idx => {
-        const x = padLeft + idx * step + barW / 2;
-        return `<text x="${x.toFixed(1)}" y="${height - 6}" fill="#94a3b8" font-size="11" text-anchor="middle">${escapeHtml(buckets[idx].label)}</text>`;
+        const x = mode === 'bars'
+          ? padLeft + idx * step + step / 2
+          : padLeft + (buckets.length > 1 ? (idx / (buckets.length - 1)) * plotW : plotW / 2);
+        return `<text x="${x.toFixed(1)}" y="${height - 6}" fill="var(--muted)" font-size="11" text-anchor="middle">${escapeHtml(buckets[idx].label)}</text>`;
       }).join('');
 
-    const midVal = Math.round(maxVal / 2);
-    const yLabels = `
-      <text x="${padLeft - 6}" y="${padTop + 10}" fill="#94a3b8" font-size="11" text-anchor="end">${maxVal}</text>
-      <text x="${padLeft - 6}" y="${padTop + plotH / 2 + 4}" fill="#94a3b8" font-size="11" text-anchor="end">${midVal}</text>
-      <text x="${padLeft - 6}" y="${padTop + plotH}" fill="#94a3b8" font-size="11" text-anchor="end">0</text>
-      <line x1="${padLeft}" y1="${padTop}" x2="${width - padRight}" y2="${padTop}" stroke="#334155" stroke-dasharray="3 3" />
-      <line x1="${padLeft}" y1="${padTop + plotH / 2}" x2="${width - padRight}" y2="${padTop + plotH / 2}" stroke="#334155" stroke-dasharray="3 3" />
-      <line x1="${padLeft}" y1="${padTop + plotH}" x2="${width - padRight}" y2="${padTop + plotH}" stroke="#334155" />
+    const coords = buckets.map((b, i) => {
+      const allowed = Number(b.allowed || 0);
+      const blocked = Number(b.blocked || 0);
+      const total = allowed + blocked;
+      const x = mode === 'bars'
+        ? padLeft + i * step + step / 2
+        : padLeft + (buckets.length > 1 ? (i / (buckets.length - 1)) * plotW : plotW / 2);
+      const allowedY = baseY - (allowed / maxVal) * plotH;
+      const totalY = baseY - (total / maxVal) * plotH;
+      return { x, allowedY, totalY, allowed, blocked, total, label: b.label };
+    });
+
+    let seriesHtml = '';
+    if (mode === 'bars') {
+      const bars = coords.map((c, i) => {
+        const bx = padLeft + i * step + (step - barW) / 2;
+        const allowedH = baseY - c.allowedY;
+        const blockedH = c.allowedY - c.totalY;
+        let rects = '';
+        if (allowedH > 0) {
+          rects += `<rect class="tl-bar-rect" data-idx="${i}" x="${bx.toFixed(1)}" y="${c.allowedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${allowedH.toFixed(1)}" fill="url(#tl-bar-allowed)" rx="${blockedH > 0 ? 1 : 2.5}"></rect>`;
+        }
+        if (blockedH > 0) {
+          rects += `<rect class="tl-bar-rect" data-idx="${i}" x="${bx.toFixed(1)}" y="${c.totalY.toFixed(1)}" width="${barW.toFixed(1)}" height="${blockedH.toFixed(1)}" fill="url(#tl-bar-blocked)" rx="2.5"></rect>`;
+        }
+        if (c.total === 0) {
+          rects += `<rect class="tl-bar-rect" data-idx="${i}" x="${bx.toFixed(1)}" y="${(baseY - 1.5).toFixed(1)}" width="${barW.toFixed(1)}" height="1.5" fill="var(--chart-baseline)" rx="0.75"></rect>`;
+        }
+        return rects;
+      }).join('');
+      seriesHtml = `<g class="tl-series">${bars}</g>`;
+    } else {
+      const allowedPts = coords.map(c => ({ x: c.x, y: c.allowedY }));
+      const totalPts = coords.map(c => ({ x: c.x, y: c.totalY }));
+      const allowedLine = buildMonotonePath(allowedPts);
+      const totalLine = buildMonotonePath(totalPts);
+
+      const allowedArea = `${allowedLine} L ${coords[coords.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${coords[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
+
+      // Stacked blocked band between allowedLine (reversed) and totalLine
+      const reversedAllowed = buildMonotonePath([...allowedPts].reverse());
+      const blockedBand = `${totalLine} L ${coords[coords.length - 1].x.toFixed(1)} ${coords[coords.length - 1].allowedY.toFixed(1)} ${reversedAllowed.replace(/^M/, 'L')} Z`;
+
+      seriesHtml = `
+        <g class="tl-area-series">
+          <path d="${allowedArea}" fill="url(#tl-grad-allowed)"></path>
+          <path d="${blockedBand}" fill="url(#tl-grad-blocked)"></path>
+          <path d="${allowedLine}" fill="none" stroke="var(--grad-allowed-1)" stroke-width="2" stroke-linecap="round"></path>
+          <path d="${totalLine}" fill="none" stroke="var(--grad-blocked-1)" stroke-width="2" stroke-linecap="round"></path>
+        </g>
+      `;
+    }
+
+    const hoverOverlay = `
+      <line id="tl-crosshair" class="tl-crosshair" x1="0" y1="${padTop}" x2="0" y2="${baseY}" opacity="0"></line>
+      <circle id="tl-dot-allowed" class="tl-hover-dot" cx="0" cy="0" r="4.5" fill="var(--grad-allowed-1)" opacity="0"></circle>
+      <circle id="tl-dot-blocked" class="tl-hover-dot" cx="0" cy="0" r="4.5" fill="var(--grad-blocked-1)" opacity="0"></circle>
+      <rect class="tl-hit-area" x="${padLeft}" y="${padTop}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"></rect>
     `;
 
-    container.innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="DNS queries timeline">${yLabels}${bars}${xLabels}</svg>`;
+    container.classList.toggle('chart-animate', shouldAnimate);
+    container.innerHTML = `
+      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="DNS queries timeline">
+        ${defs}
+        ${gridLines}
+        ${seriesHtml}
+        ${xLabels}
+        ${hoverOverlay}
+      </svg>
+      <div id="tl-tooltip" class="chart-tooltip" role="status" aria-hidden="true"></div>
+    `;
+
+    const svg = container.querySelector('svg');
+    const hitArea = svg.querySelector('.tl-hit-area');
+    const crosshair = svg.querySelector('#tl-crosshair');
+    const dotAllowed = svg.querySelector('#tl-dot-allowed');
+    const dotBlocked = svg.querySelector('#tl-dot-blocked');
+    const tooltip = container.querySelector('#tl-tooltip');
+    const barRects = mode === 'bars' ? Array.from(svg.querySelectorAll('.tl-bar-rect')) : [];
+
+    function hideTooltip() {
+      crosshair.setAttribute('opacity', '0');
+      dotAllowed.setAttribute('opacity', '0');
+      dotBlocked.setAttribute('opacity', '0');
+      tooltip.classList.remove('visible');
+      tooltip.setAttribute('aria-hidden', 'true');
+      if (barRects.length) {
+        barRects.forEach(r => r.classList.remove('dimmed'));
+      }
+    }
+
+    hitArea.addEventListener('pointermove', (e) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * width;
+      const clampedX = Math.min(padLeft + plotW, Math.max(padLeft, svgX));
+      let idx = 0;
+      if (mode === 'bars') {
+        idx = Math.min(coords.length - 1, Math.max(0, Math.floor((clampedX - padLeft) / step)));
+      } else if (coords.length > 1) {
+        idx = Math.min(coords.length - 1, Math.max(0, Math.round(((clampedX - padLeft) / plotW) * (coords.length - 1))));
+      }
+
+      const pt = coords[idx];
+      if (!pt) return;
+
+      crosshair.setAttribute('x1', pt.x.toFixed(1));
+      crosshair.setAttribute('x2', pt.x.toFixed(1));
+      crosshair.setAttribute('opacity', '1');
+
+      dotAllowed.setAttribute('cx', pt.x.toFixed(1));
+      dotAllowed.setAttribute('cy', pt.allowedY.toFixed(1));
+      dotAllowed.setAttribute('opacity', pt.allowed > 0 || pt.total === 0 ? '1' : '0');
+
+      dotBlocked.setAttribute('cx', pt.x.toFixed(1));
+      dotBlocked.setAttribute('cy', pt.totalY.toFixed(1));
+      dotBlocked.setAttribute('opacity', pt.blocked > 0 ? '1' : '0');
+
+      if (barRects.length) {
+        barRects.forEach(r => r.classList.toggle('dimmed', Number(r.dataset.idx) !== idx));
+      }
+
+      const blockPct = pt.total > 0 ? ((pt.blocked / pt.total) * 100).toFixed(1) : '0.0';
+      tooltip.innerHTML = `
+        <div class="tt-time">${escapeHtml(pt.label)}</div>
+        <div class="tt-row">
+          <span class="tt-label"><span class="tt-dot" style="background:var(--grad-allowed-1)"></span>Allowed / Cached</span>
+          <strong>${formatNumber(pt.allowed)}</strong>
+        </div>
+        <div class="tt-row">
+          <span class="tt-label"><span class="tt-dot" style="background:var(--grad-blocked-1)"></span>Blocked</span>
+          <strong>${formatNumber(pt.blocked)}</strong>
+        </div>
+        <div class="tt-divider"></div>
+        <div class="tt-row">
+          <span>Total (${blockPct}% blocked)</span>
+          <strong>${formatNumber(pt.total)}</strong>
+        </div>
+      `;
+
+      const containerWidth = container.clientWidth || rect.width;
+      const pxX = (pt.x / width) * rect.width;
+      const tipW = tooltip.offsetWidth || 170;
+      const left = pxX + tipW + 18 > containerWidth
+        ? Math.max(8, pxX - tipW - 14)
+        : Math.min(containerWidth - tipW - 8, pxX + 14);
+      tooltip.style.left = `${left.toFixed(0)}px`;
+      tooltip.classList.add('visible');
+      tooltip.setAttribute('aria-hidden', 'false');
+    });
+
+    hitArea.addEventListener('pointerleave', hideTooltip);
+  }
+
+  function renderBreakdownChart(sum) {
+    const container = document.getElementById('breakdown-chart');
+    if (!container) return;
+
+    const allowed = Number(sum.allowed_queries || 0);
+    const cached = Number(sum.cached_queries || 0);
+    const blocked = Number(sum.blocked_queries || 0);
+    const errored = Number(sum.error_queries || 0);
+    const total = allowed + cached + blocked + errored;
+
+    const sig = JSON.stringify([allowed, cached, blocked, errored]);
+    if (container.dataset.sig === sig) return;
+    container.dataset.sig = sig;
+
+    const slices = [
+      { key: 'allowed', label: 'Allowed', count: allowed, grad: 'donut-grad-allowed', swatch: 'linear-gradient(135deg, var(--grad-allowed-1), var(--grad-allowed-2))' },
+      { key: 'cached', label: 'Cached', count: cached, grad: 'donut-grad-cached', swatch: 'linear-gradient(135deg, var(--grad-cached-1), var(--grad-cached-2))' },
+      { key: 'blocked', label: 'Blocked', count: blocked, grad: 'donut-grad-blocked', swatch: 'linear-gradient(135deg, var(--grad-blocked-1), var(--grad-blocked-2))' },
+    ];
+    if (errored > 0) {
+      slices.push({ key: 'error', label: 'Errors', count: errored, grad: 'donut-grad-error', swatch: 'linear-gradient(135deg, var(--grad-warning-1), var(--grad-warning-2))' });
+    }
+
+    const defs = `
+      <defs>
+        <linearGradient id="donut-grad-allowed" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="var(--grad-allowed-1)" />
+          <stop offset="100%" stop-color="var(--grad-allowed-2)" />
+        </linearGradient>
+        <linearGradient id="donut-grad-cached" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="var(--grad-cached-1)" />
+          <stop offset="100%" stop-color="var(--grad-cached-2)" />
+        </linearGradient>
+        <linearGradient id="donut-grad-blocked" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="var(--grad-blocked-1)" />
+          <stop offset="100%" stop-color="var(--grad-blocked-2)" />
+        </linearGradient>
+        <linearGradient id="donut-grad-error" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="var(--grad-warning-1)" />
+          <stop offset="100%" stop-color="var(--grad-warning-2)" />
+        </linearGradient>
+      </defs>
+    `;
+
+    let offset = 0;
+    const activeSlices = slices.filter(s => s.count > 0);
+    const gap = activeSlices.length > 1 ? 3 : 0;
+    const circles = total > 0
+      ? activeSlices.map(s => {
+          const arcLen = (s.count / total) * DONUT_CIRCUMFERENCE;
+          const drawLen = Math.max(2, arcLen - gap);
+          const dashOffset = -offset;
+          offset += arcLen;
+          return `<circle class="donut-slice" data-slice="${s.key}" cx="90" cy="90" r="${DONUT_RADIUS}" fill="none" stroke="url(#${s.grad})" stroke-width="15" stroke-linecap="round" stroke-dasharray="${drawLen.toFixed(2)} ${(DONUT_CIRCUMFERENCE - drawLen).toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 90 90)"><title>${escapeHtml(s.label)}: ${formatNumber(s.count)} — click to view in Query Log</title></circle>`;
+        }).join('')
+      : '';
+
+    const legendRows = slices.map(s => {
+      const pct = total > 0 ? ((s.count / total) * 100).toFixed(1) : '0.0';
+      return `
+        <div class="breakdown-row" data-slice="${s.key}" role="button" tabindex="0" title="View ${escapeHtml(s.label)} in Query Log">
+          <span class="breakdown-name">
+            <span class="breakdown-swatch" style="background:${s.swatch}"></span>
+            <span>${escapeHtml(s.label)}</span>
+          </span>
+          <span class="breakdown-stats">
+            <span class="breakdown-count">${formatNumber(s.count)}</span>
+            <span class="breakdown-pct">${pct}%</span>
+            <span class="breakdown-arrow" aria-hidden="true">&#8250;</span>
+          </span>
+        </div>
+      `;
+    }).join('');
+
+    container.innerHTML = `
+      <div class="donut-stage">
+        <svg viewBox="0 0 180 180" role="img" aria-label="DNS query distribution">
+          ${defs}
+          <circle cx="90" cy="90" r="${DONUT_RADIUS}" fill="none" stroke="var(--surface-subtle)" stroke-width="15"></circle>
+          ${circles}
+        </svg>
+        <div class="donut-center">
+          <div class="donut-center-value" id="donut-center-val">${formatNumber(total)}</div>
+          <div class="donut-center-label" id="donut-center-lbl">Total queries</div>
+        </div>
+      </div>
+      <div class="breakdown-legend">${legendRows}</div>
+    `;
+
+    const centerVal = container.querySelector('#donut-center-val');
+    const centerLbl = container.querySelector('#donut-center-lbl');
+    const sliceEls = Array.from(container.querySelectorAll('.donut-slice'));
+    const rowEls = Array.from(container.querySelectorAll('.breakdown-row'));
+
+    function setActiveSlice(key) {
+      if (!key) {
+        sliceEls.forEach(el => {
+          el.classList.remove('active', 'dimmed');
+        });
+        rowEls.forEach(el => el.classList.remove('active'));
+        centerVal.textContent = formatNumber(total);
+        centerLbl.textContent = 'Total queries';
+        return;
+      }
+      const match = slices.find(s => s.key === key);
+      if (!match) return;
+      const pct = total > 0 ? ((match.count / total) * 100).toFixed(1) : '0.0';
+      sliceEls.forEach(el => {
+        const isMatch = el.dataset.slice === key;
+        el.classList.toggle('active', isMatch);
+        el.classList.toggle('dimmed', !isMatch);
+      });
+      rowEls.forEach(el => el.classList.toggle('active', el.dataset.slice === key));
+      centerVal.textContent = `${pct}%`;
+      centerLbl.textContent = match.label;
+    }
+
+    sliceEls.forEach(el => {
+      el.addEventListener('pointerenter', () => setActiveSlice(el.dataset.slice));
+      el.addEventListener('pointerleave', () => setActiveSlice(null));
+      el.addEventListener('click', () => openLogsWithStatus(el.dataset.slice));
+    });
+    rowEls.forEach(el => {
+      el.addEventListener('pointerenter', () => setActiveSlice(el.dataset.slice));
+      el.addEventListener('pointerleave', () => setActiveSlice(null));
+      el.addEventListener('click', () => openLogsWithStatus(el.dataset.slice));
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openLogsWithStatus(el.dataset.slice);
+        }
+      });
+    });
+  }
+
+  function syncChartModeButtons() {
+    document.querySelectorAll('#chart-mode-toggle .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.chartMode === state.chartMode);
+    });
   }
 
   async function loadLogs() {
@@ -217,6 +800,10 @@
 
   function renderLogs(logs) {
     const tbody = document.getElementById('logs-body');
+    if (shouldPreserveSelection(tbody)) return;
+    const sig = JSON.stringify(logs);
+    if (tbody.dataset.sig === sig) return;
+    tbody.dataset.sig = sig;
     if (!logs.length) {
       tbody.innerHTML = '<tr><td colspan="8" class="empty">No matching DNS queries</td></tr>';
       return;
@@ -224,19 +811,33 @@
     tbody.innerHTML = logs.map(e => {
       const badgeClass = `badge-${escapeHtml(e.status)}`;
       const isBlocked = e.status === 'blocked';
+      const isError = e.status === 'error';
       const actionType = isBlocked ? 'allow' : 'block';
       const actionLabel = isBlocked ? 'Allow' : 'Block';
       const actionBtnClass = isBlocked ? 'btn-allow' : 'btn-danger';
       const detail = e.source ? `${e.reason} (${e.source})` : e.reason;
+      const reasonCell = isError
+        ? `<td>
+            <div class="error-detail-cell">
+              <span class="error-reason">${escapeHtml(e.reason || 'error')}</span>
+              ${e.source ? `<span class="error-source">${escapeHtml(e.source)}</span>` : ''}
+            </div>
+          </td>`
+        : `<td class="truncate" title="${escapeHtml(detail)}">${escapeHtml(detail)}</td>`;
 
       return `
-        <tr>
+        <tr class="${isError ? 'row-error' : ''}">
           <td class="mono">${escapeHtml(formatTime(e.timestamp))}</td>
           <td class="mono">${escapeHtml(e.client_ip || '-')}</td>
-          <td class="mono truncate" title="${escapeHtml(e.domain)}">${escapeHtml(e.domain)}</td>
+          <td class="mono">
+            <div class="domain-cell">
+              <span class="truncate" title="${escapeHtml(e.domain)}">${escapeHtml(e.domain)}</span>
+              <button type="button" class="copy-btn" data-copy="${escapeHtml(e.domain)}" title="Copy domain" aria-label="Copy ${escapeHtml(e.domain)}">Copy</button>
+            </div>
+          </td>
           <td><span class="mono">${escapeHtml(e.qtype)}</span></td>
           <td><span class="badge ${badgeClass}">${escapeHtml(e.status)}</span></td>
-          <td class="truncate" title="${escapeHtml(detail)}">${escapeHtml(detail)}</td>
+          ${reasonCell}
           <td class="num mono">${Number(e.duration_ms || 0).toFixed(1)} ms</td>
           <td class="num">
             <button class="btn btn-sm ${actionBtnClass}" data-quick-rule="${actionType}" data-domain="${escapeHtml(e.domain)}">
@@ -394,33 +995,71 @@
     }, 2000);
   }
 
+  // Theme toggle button
+  const themeBtn = document.getElementById('btn-theme-toggle');
+  if (themeBtn) {
+    themeBtn.addEventListener('click', () => {
+      const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      applyTheme(current === 'dark' ? 'light' : 'dark', true);
+    });
+  }
+
+  // Chart mode segmented control
+  const chartToggle = document.getElementById('chart-mode-toggle');
+  if (chartToggle) {
+    chartToggle.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-chart-mode]');
+      if (!btn) return;
+      const mode = btn.dataset.chartMode === 'bars' ? 'bars' : 'area';
+      if (state.chartMode === mode) return;
+      state.chartMode = mode;
+      try {
+        localStorage.setItem(CHART_MODE_KEY, mode);
+      } catch {
+        // ignore storage access issues
+      }
+      syncChartModeButtons();
+      renderTimelineChart(state.lastTimelineBuckets);
+    });
+  }
+
+  // Copy-to-clipboard button delegation
+  document.addEventListener('click', (e) => {
+    const copyBtn = e.target.closest('[data-copy]');
+    if (copyBtn) {
+      copyText(copyBtn.dataset.copy);
+    }
+  });
+
   // Navigation events
   document.querySelectorAll('.nav-tab').forEach(btn => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  // Pause / Resume dropdown
-  document.getElementById('pause-select').addEventListener('change', async (e) => {
-    const val = e.target.value;
-    e.target.value = '';
-    if (!val) return;
-    try {
-      if (val === 'resume') {
-        await api('/api/protection', { method: 'POST', body: JSON.stringify({ enabled: true }) });
-        showToast('Protection resumed', 'success');
-      } else if (val === 'indefinite') {
-        await api('/api/protection', { method: 'POST', body: JSON.stringify({ enabled: false, duration_minutes: 0 }) });
-        showToast('Protection paused indefinitely', 'info');
-      } else {
-        const mins = Number(val);
-        await api('/api/protection', { method: 'POST', body: JSON.stringify({ enabled: false, duration_minutes: mins }) });
-        showToast(`Protection paused for ${mins} minutes`, 'info');
+  // Blocking On/Off toggle
+  const blockingToggle = document.getElementById('blocking-toggle');
+  if (blockingToggle) {
+    blockingToggle.addEventListener('click', async () => {
+      const nextEnabled = !state.protectionEnabled;
+      blockingToggle.disabled = true;
+      try {
+        const res = await api('/api/protection', {
+          method: 'POST',
+          body: JSON.stringify({ enabled: nextEnabled, duration_minutes: 0 }),
+        });
+        updateProtectionUI(res.protection_enabled);
+        showToast(
+          res.protection_enabled ? 'Blocking enabled' : 'Blocking off — routing requests upstream',
+          res.protection_enabled ? 'success' : 'info'
+        );
+        loadStatus();
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        blockingToggle.disabled = false;
       }
-      loadStatus();
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
+    });
+  }
 
   // Query Log filters & actions
   document.querySelectorAll('#log-status-pills .pill').forEach(btn => {
@@ -743,6 +1382,8 @@
   });
 
   // Initial load
+  initTheme();
+  syncChartModeButtons();
   loadStatus();
   loadDashboard();
   startPolling();
