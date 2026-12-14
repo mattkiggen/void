@@ -19,6 +19,7 @@ func TestBlockerPrecedenceAndMatching(t *testing.T) {
 		{ID: "3", Domain: "exactonly.org", Type: store.RuleTypeBlock, IncludeSubdomains: false, Enabled: true},
 		{ID: "4", Domain: "disabled.org", Type: store.RuleTypeBlock, IncludeSubdomains: true, Enabled: false},
 	}
+	
 	lists := []ListData{
 		{
 			List: store.Blocklist{ID: "l1", Name: "Default List", Enabled: true},
