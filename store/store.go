@@ -2,12 +2,16 @@ package store
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -15,11 +19,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/mattkiggen/void/internal/blocklist"
-	"github.com/mattkiggen/void/internal/dnsmsg"
+	"github.com/mattkiggen/void/blocklist"
+	"github.com/mattkiggen/void/dnsmsg"
 	_ "modernc.org/sqlite"
 )
 
@@ -77,11 +81,11 @@ type legacyState struct {
 // Store provides thread-safe persistent CRUD for Void configuration and cached blocklists
 // backed by a SQLite database (void.db).
 type Store struct {
-	mu       sync.RWMutex
 	dataDir  string
 	dbPath   string
 	db       *sql.DB
-	settings Settings
+	readDB   *sql.DB
+	settings atomic.Pointer[Settings]
 }
 
 // DefaultSettings returns default DNS and blocking settings.
@@ -131,28 +135,64 @@ func New(dataDir string) (*Store, error) {
 	}
 
 	s := &Store{
-		dataDir:  dataDir,
-		dbPath:   dbPath,
-		db:       db,
-		settings: DefaultSettings(),
+		dataDir: dataDir,
+		dbPath:  dbPath,
+		db:      db,
 	}
+	def := DefaultSettings()
+	s.settings.Store(&def)
 
 	if err := s.initOrMigrate(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 
-	loaded, err := s.loadSettingsFromDB()
-	if err != nil {
+	if err := s.migrateBlocklistBlobs(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	s.settings = loaded
+
+	readDSN := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)",
+	}).String()
+
+	readDB, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open sqlite reader %s: %w", dbPath, err)
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+	readDB.SetConnMaxLifetime(0)
+	readDB.SetConnMaxIdleTime(0)
+	if err := readDB.Ping(); err != nil {
+		_ = readDB.Close()
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite reader %s: %w", dbPath, err)
+	}
+	s.readDB = readDB
+
+	loaded, err := s.loadSettingsFromDB()
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.storeSettings(loaded)
 	return s, nil
 }
 
-// DB returns the underlying SQLite connection pool shared across Void components.
+// DB returns the underlying SQLite writer connection pool shared across Void components.
 func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+// ReadDB returns the concurrent read-only SQLite connection pool.
+func (s *Store) ReadDB() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
 	return s.db
 }
 
@@ -161,12 +201,20 @@ func (s *Store) DBPath() string {
 	return s.dbPath
 }
 
-// Close closes the underlying SQLite database connection.
+// Close closes the underlying SQLite database connections.
 func (s *Store) Close() error {
-	if s.db == nil {
-		return nil
+	var errs []error
+	if s.readDB != nil {
+		if err := s.readDB.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return s.db.Close()
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func initSQLite(db *sql.DB) error {
@@ -211,6 +259,11 @@ func initSQLite(db *sql.DB) error {
 		match_type TEXT NOT NULL CHECK (match_type IN ('exact', 'suffix')),
 		domain TEXT NOT NULL,
 		PRIMARY KEY (blocklist_id, match_type, domain),
+		FOREIGN KEY (blocklist_id) REFERENCES blocklists(id) ON DELETE CASCADE
+	);
+	CREATE TABLE IF NOT EXISTS blocklist_blobs (
+		blocklist_id TEXT PRIMARY KEY,
+		data BLOB NOT NULL,
 		FOREIGN KEY (blocklist_id) REFERENCES blocklists(id) ON DELETE CASCADE
 	);
 	CREATE TABLE IF NOT EXISTS manual_rules (
@@ -443,12 +496,26 @@ func NormalizeUpstream(addr string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+func (s *Store) storeSettings(next Settings) {
+	snap := &Settings{
+		Upstreams:            append([]string(nil), next.Upstreams...),
+		BlockMode:            next.BlockMode,
+		CacheEnabled:         next.CacheEnabled,
+		RefreshIntervalHours: next.RefreshIntervalHours,
+	}
+	s.settings.Store(snap)
+}
+
+// SettingsSnapshot returns a read-only pointer to the current immutable settings snapshot.
+func (s *Store) SettingsSnapshot() *Settings {
+	return s.settings.Load()
+}
+
 // GetSettings returns a copy of the current settings.
 func (s *Store) GetSettings() Settings {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := s.settings
-	out.Upstreams = append([]string(nil), s.settings.Upstreams...)
+	snap := s.settings.Load()
+	out := *snap
+	out.Upstreams = append([]string(nil), snap.Upstreams...)
 	return out
 }
 
@@ -490,14 +557,7 @@ func (s *Store) UpdateSettings(next Settings) (Settings, error) {
 		return Settings{}, err
 	}
 
-	s.mu.Lock()
-	s.settings = Settings{
-		Upstreams:            append([]string(nil), next.Upstreams...),
-		BlockMode:            next.BlockMode,
-		CacheEnabled:         next.CacheEnabled,
-		RefreshIntervalHours: next.RefreshIntervalHours,
-	}
-	s.mu.Unlock()
+	s.storeSettings(next)
 
 	out := next
 	out.Upstreams = append([]string(nil), next.Upstreams...)
@@ -506,7 +566,7 @@ func (s *Store) UpdateSettings(next Settings) (Settings, error) {
 
 // ListBlocklists returns a copy of all configured blocklists.
 func (s *Store) ListBlocklists() []Blocklist {
-	rows, err := s.db.Query(
+	rows, err := s.ReadDB().Query(
 		`SELECT id, name, url, enabled, domain_count, last_updated, last_error, created_at
 		 FROM blocklists
 		 ORDER BY rowid ASC`,
@@ -534,7 +594,7 @@ func (s *Store) ListBlocklists() []Blocklist {
 
 // GetBlocklist returns a blocklist by ID.
 func (s *Store) GetBlocklist(id string) (Blocklist, error) {
-	row := s.db.QueryRow(
+	row := s.ReadDB().QueryRow(
 		`SELECT id, name, url, enabled, domain_count, last_updated, last_error, created_at
 		 FROM blocklists
 		 WHERE id = ?`,
@@ -697,7 +757,23 @@ func (s *Store) SaveBlocklistDomains(id string, parsed *blocklist.ParsedList) er
 // LoadBlocklistDomains reads the cached parsed domain list for blocklist id from SQLite.
 // If no domains are stored yet, it returns an empty ParsedList and nil error.
 func (s *Store) LoadBlocklistDomains(id string) (*blocklist.ParsedList, error) {
-	rows, err := s.db.Query(
+	var blob []byte
+	err := s.ReadDB().QueryRow(
+		"SELECT data FROM blocklist_blobs WHERE blocklist_id = ?",
+		id,
+	).Scan(&blob)
+	if err == nil {
+		return decodeParsedList(blob)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	return loadBlocklistDomainsLegacy(s.ReadDB(), id)
+}
+
+func loadBlocklistDomainsLegacy(q *sql.DB, id string) (*blocklist.ParsedList, error) {
+	rows, err := q.Query(
 		"SELECT match_type, domain FROM blocklist_domains WHERE blocklist_id = ?",
 		id,
 	)
@@ -727,7 +803,7 @@ func (s *Store) LoadBlocklistDomains(id string) (*blocklist.ParsedList, error) {
 
 // ListRules returns a copy of all manual rules.
 func (s *Store) ListRules() []ManualRule {
-	rows, err := s.db.Query(
+	rows, err := s.ReadDB().Query(
 		`SELECT id, domain, type, include_subdomains, comment, enabled, created_at
 		 FROM manual_rules
 		 ORDER BY rowid ASC`,
@@ -900,27 +976,159 @@ func replaceBlocklistDomainsTx(tx *sql.Tx, id string, parsed *blocklist.ParsedLi
 		return err
 	}
 	if parsed == nil || (len(parsed.Exact) == 0 && len(parsed.Suffix) == 0) {
-		return nil
+		_, err := tx.Exec("DELETE FROM blocklist_blobs WHERE blocklist_id = ?", id)
+		return err
 	}
-	stmt, err := tx.Prepare(
-		"INSERT OR IGNORE INTO blocklist_domains (blocklist_id, match_type, domain) VALUES (?, ?, ?)",
-	)
+	blob, err := encodeParsedList(parsed)
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
+	_, err = tx.Exec(
+		`INSERT INTO blocklist_blobs (blocklist_id, data) VALUES (?, ?)
+		 ON CONFLICT(blocklist_id) DO UPDATE SET data = excluded.data`,
+		id, blob,
+	)
+	return err
+}
 
-	for _, d := range parsed.Exact {
-		if _, err := stmt.Exec(id, "exact", d); err != nil {
+func (s *Store) migrateBlocklistBlobs() error {
+	rows, err := s.db.Query("SELECT DISTINCT blocklist_id FROM blocklist_domains")
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
 			return err
 		}
+		ids = append(ids, id)
 	}
-	for _, d := range parsed.Suffix {
-		if _, err := stmt.Exec(id, "suffix", d); err != nil {
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(ids) == 0 {
+		return nil
+	}
+
+	for _, id := range ids {
+		parsed, err := loadBlocklistDomainsLegacy(s.db, id)
+		if err != nil {
+			return fmt.Errorf("migrate legacy blocklist domains %s: %w", id, err)
+		}
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		if err := replaceBlocklistDomainsTx(tx, id, parsed); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("migrate blocklist blob %s: %w", id, err)
+		}
+		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+const blocklistBlobMagic = "VBL1"
+
+func encodeParsedList(p *blocklist.ParsedList) ([]byte, error) {
+	if p == nil {
+		p = &blocklist.ParsedList{}
+	}
+	totalBytes := 12
+	for _, d := range p.Exact {
+		totalBytes += len(d) + 1
+	}
+	for _, d := range p.Suffix {
+		totalBytes += len(d) + 1
+	}
+
+	raw := make([]byte, totalBytes)
+	copy(raw[0:4], blocklistBlobMagic)
+	binary.BigEndian.PutUint32(raw[4:8], uint32(len(p.Exact)))
+	binary.BigEndian.PutUint32(raw[8:12], uint32(len(p.Suffix)))
+
+	pos := 12
+	for _, d := range p.Exact {
+		copy(raw[pos:], d)
+		pos += len(d)
+		raw[pos] = '\n'
+		pos++
+	}
+	for _, d := range p.Suffix {
+		copy(raw[pos:], d)
+		pos += len(d)
+		raw[pos] = '\n'
+		pos++
+	}
+
+	var out bytes.Buffer
+	out.Grow(totalBytes / 3)
+	gz, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gz.Write(raw); err != nil {
+		_ = gz.Close()
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func decodeParsedList(data []byte) (*blocklist.ParsedList, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("open blocklist blob gzip: %w", err)
+	}
+	defer gz.Close()
+
+	raw, err := io.ReadAll(gz)
+	if err != nil {
+		return nil, fmt.Errorf("read blocklist blob: %w", err)
+	}
+	if len(raw) < 12 || string(raw[0:4]) != blocklistBlobMagic {
+		return nil, errors.New("invalid blocklist blob header")
+	}
+
+	exactCount := int(binary.BigEndian.Uint32(raw[4:8]))
+	suffixCount := int(binary.BigEndian.Uint32(raw[8:12]))
+	payload := string(raw[12:])
+	if exactCount+suffixCount > len(payload) {
+		return nil, errors.New("corrupt blocklist blob counts")
+	}
+
+	out := &blocklist.ParsedList{
+		Exact:  make([]string, 0, exactCount),
+		Suffix: make([]string, 0, suffixCount),
+	}
+
+	pos := 0
+	for i := 0; i < exactCount; i++ {
+		idx := strings.IndexByte(payload[pos:], '\n')
+		if idx < 0 {
+			return nil, errors.New("truncated blocklist blob exact section")
+		}
+		out.Exact = append(out.Exact, payload[pos:pos+idx])
+		pos += idx + 1
+	}
+	for i := 0; i < suffixCount; i++ {
+		idx := strings.IndexByte(payload[pos:], '\n')
+		if idx < 0 {
+			return nil, errors.New("truncated blocklist blob suffix section")
+		}
+		out.Suffix = append(out.Suffix, payload[pos:pos+idx])
+		pos += idx + 1
+	}
+	return out, nil
 }
 
 func insertRuleTx(tx *sql.Tx, r ManualRule) error {

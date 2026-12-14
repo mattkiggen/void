@@ -46,32 +46,35 @@ func DomainNormalize(raw string) (string, bool) {
 	if _, ok := reservedLocalHosts[s]; ok {
 		return "", false
 	}
-	// Reject IPv4 and IPv6 addresses.
-	if _, err := netip.ParseAddr(s); err == nil {
-		return "", false
-	}
-	if strings.ContainsAny(s, " \t\r\n/\\:@?&=*#!") {
-		return "", false
-	}
-	// Require at least one dot for standard hostnames? Allow single-label?
-	// Standard DNS domains (and local test domains) can have 1+ labels,
-	// so validate each label per RFC 1035/952 (allowing '_' for SRV/DMARC records).
-	labels := strings.Split(s, ".")
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
-			return "", false
-		}
-		for i := 0; i < len(label); i++ {
-			c := label[i]
-			valid := (c >= 'a' && c <= 'z') ||
-				(c >= '0' && c <= '9') ||
-				c == '-' ||
-				c == '_'
-			if !valid {
+
+	// Validate each label per RFC 1035/952 (allowing '_' for SRV/DMARC records)
+	// in a single scan without allocating a slice of labels.
+	labelStart := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '.' {
+			labelLen := i - labelStart
+			if labelLen == 0 || labelLen > 63 {
 				return "", false
 			}
+			if s[labelStart] == '-' || s[i-1] == '-' {
+				return "", false
+			}
+			labelStart = i + 1
+			continue
 		}
-		if label[0] == '-' || label[len(label)-1] == '-' {
+		c := s[i]
+		valid := (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' ||
+			c == '_'
+		if !valid {
+			return "", false
+		}
+	}
+
+	// Reject IPv4 addresses (IPv6 addresses contain ':' and were already rejected above).
+	if s[0] >= '0' && s[0] <= '9' {
+		if _, err := netip.ParseAddr(s); err == nil {
 			return "", false
 		}
 	}

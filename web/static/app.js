@@ -986,11 +986,13 @@
   function startPolling() {
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollTimer = setInterval(() => {
-      loadStatus();
       if (state.activeTab === 'dashboard') {
         loadDashboard();
-      } else if (state.activeTab === 'logs' && document.getElementById('log-autorefresh').checked) {
-        loadLogs();
+      } else {
+        loadStatus();
+        if (state.activeTab === 'logs' && document.getElementById('log-autorefresh').checked) {
+          loadLogs();
+        }
       }
     }, 2000);
   }

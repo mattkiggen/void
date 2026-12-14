@@ -10,19 +10,73 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mattkiggen/void/internal/blocker"
-	"github.com/mattkiggen/void/internal/dnsmsg"
-	"github.com/mattkiggen/void/internal/stats"
-	"github.com/mattkiggen/void/internal/store"
+	"github.com/mattkiggen/void/blocker"
+	"github.com/mattkiggen/void/dnsmsg"
+	"github.com/mattkiggen/void/stats"
+	"github.com/mattkiggen/void/store"
 )
 
 const (
 	udpBufferSize       = 4096
 	upstreamTimeout     = 2500 * time.Millisecond
+	upstreamHedgeDelay  = 200 * time.Millisecond
 	tcpClientTimeout    = 5 * time.Second
 	maxConcurrentConns  = 512
 	maxTCPMessageLength = 65535
 )
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, udpBufferSize)
+		return &b
+	},
+}
+
+type flightKey struct {
+	domain string
+	qtype  uint16
+	qclass uint16
+	useTCP bool
+}
+
+type flightResult struct {
+	resp     []byte
+	upstream string
+	err      error
+}
+
+type flightCall struct {
+	done chan struct{}
+	res  flightResult
+}
+
+type flightGroup struct {
+	mu sync.Mutex
+	m  map[flightKey]*flightCall
+}
+
+func (g *flightGroup) Do(key flightKey, fn func() flightResult) (flightResult, bool) {
+	g.mu.Lock()
+	if g.m == nil {
+		g.m = make(map[flightKey]*flightCall)
+	}
+	if c, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		<-c.done
+		return c.res, true
+	}
+	c := &flightCall{done: make(chan struct{})}
+	g.m[key] = c
+	g.mu.Unlock()
+
+	c.res = fn()
+
+	g.mu.Lock()
+	delete(g.m, key)
+	g.mu.Unlock()
+	close(c.done)
+	return c.res, false
+}
 
 // TestLookupResult holds the outcome of a diagnostic DNS lookup via LookupTest.
 type TestLookupResult struct {
@@ -45,6 +99,7 @@ type Server struct {
 	blocker *blocker.Blocker
 	stats   *stats.Collector
 	cache   *Cache
+	flights flightGroup
 	sem     chan struct{}
 
 	mu      sync.Mutex
@@ -172,7 +227,7 @@ func (s *Server) LookupTest(ctx context.Context, domain string, qtype uint16, re
 		return res, err
 	}
 
-	settings := s.store.GetSettings()
+	settings := s.store.SettingsSnapshot()
 	q := msg.Questions[0]
 
 	if dec.Blocked {
@@ -220,34 +275,37 @@ func (s *Server) LookupTest(ctx context.Context, domain string, qtype uint16, re
 }
 
 func (s *Server) serveUDP(conn net.PacketConn) {
-	buf := make([]byte, udpBufferSize)
 	for {
+		bp := udpBufPool.Get().(*[]byte)
+		buf := *bp
 		n, peerAddr, err := conn.ReadFrom(buf)
 		if err != nil {
+			udpBufPool.Put(bp)
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
 			continue
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
+		pkt := buf[:n]
 
 		select {
 		case s.sem <- struct{}{}:
 			s.wg.Add(1)
-			go func(query []byte, peer net.Addr) {
+			go func(bufPtr *[]byte, query []byte, peer net.Addr) {
 				defer s.wg.Done()
 				defer func() { <-s.sem }()
+				defer udpBufPool.Put(bufPtr)
 				resp := s.handleQuery(query, extractClientIP(peer), false)
 				if len(resp) > 0 {
 					_, _ = conn.WriteTo(resp, peer)
 				}
-			}(pkt, peerAddr)
+			}(bp, pkt, peerAddr)
 		default:
 			// Shed load if bounded concurrency limit is saturated.
 			if sf, err := dnsmsg.BuildServFail(pkt); err == nil {
 				_, _ = conn.WriteTo(sf, peerAddr)
 			}
+			udpBufPool.Put(bp)
 		}
 	}
 }
@@ -315,7 +373,7 @@ func (s *Server) handleQuery(pkt []byte, clientIP string, useTCP bool) []byte {
 	}
 
 	q := msg.Questions[0]
-	settings := s.store.GetSettings()
+	settings := s.store.SettingsSnapshot()
 	dec := s.blocker.Check(q.Name)
 
 	if dec.Blocked {
@@ -356,10 +414,39 @@ func (s *Server) handleQuery(pkt []byte, clientIP string, useTCP bool) []byte {
 		upstream string
 		fwdErr   error
 	)
-	if useTCP {
-		resp, upstream, fwdErr = s.forwardTCP(context.Background(), pkt, settings.Upstreams)
+
+	forwardOnce := func() ([]byte, string, error) {
+		if useTCP {
+			return s.forwardTCP(context.Background(), pkt, settings.Upstreams)
+		}
+		return s.forwardUDP(context.Background(), pkt, settings.Upstreams)
+	}
+
+	if settings.CacheEnabled {
+		key := flightKey{
+			domain: q.Name,
+			qtype:  q.Type,
+			qclass: q.Class,
+			useTCP: useTCP,
+		}
+		res, shared := s.flights.Do(key, func() flightResult {
+			r, up, err := forwardOnce()
+			if err == nil {
+				if rcode, truncated, minTTL, ok := dnsmsg.ExtractCacheInfo(r); ok &&
+					!truncated &&
+					(rcode == dnsmsg.RcodeSuccess || rcode == dnsmsg.RcodeNameError) &&
+					minTTL > 0 {
+					s.cache.Set(q.Name, q.Type, q.Class, r, minTTL)
+				}
+			}
+			return flightResult{resp: r, upstream: up, err: err}
+		})
+		resp, upstream, fwdErr = res.resp, res.upstream, res.err
+		if fwdErr == nil && shared {
+			resp = dnsmsg.SetTransactionID(resp, msg.Header.ID)
+		}
 	} else {
-		resp, upstream, fwdErr = s.forwardUDP(context.Background(), pkt, settings.Upstreams)
+		resp, upstream, fwdErr = forwardOnce()
 	}
 
 	if fwdErr != nil {
@@ -375,15 +462,6 @@ func (s *Server) handleQuery(pkt []byte, clientIP string, useTCP bool) []byte {
 			DurationMs: elapsedMs(start),
 		})
 		return sf
-	}
-
-	if settings.CacheEnabled {
-		if rcode, truncated, minTTL, ok := dnsmsg.ExtractCacheInfo(resp); ok &&
-			!truncated &&
-			(rcode == dnsmsg.RcodeSuccess || rcode == dnsmsg.RcodeNameError) &&
-			minTTL > 0 {
-			s.cache.Set(q.Name, q.Type, q.Class, resp, minTTL)
-		}
 	}
 
 	reason := dec.Reason
@@ -408,37 +486,130 @@ func (s *Server) forwardUDP(ctx context.Context, query []byte, upstreams []strin
 		return nil, "", errors.New("no upstream DNS servers configured")
 	}
 
+	hctx, cancel := context.WithTimeout(ctx, upstreamTimeout)
+
+	if len(upstreams) == 1 {
+		defer cancel()
+		resp, err := querySingleUDP(hctx, query, upstreams[0])
+		if err != nil {
+			return nil, "", err
+		}
+		return resp, upstreams[0], nil
+	}
+
+	type result struct {
+		resp     []byte
+		upstream string
+		err      error
+	}
+	ch := make(chan result, len(upstreams))
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+
+	launch := func(idx int) {
+		up := upstreams[idx]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := querySingleUDP(hctx, query, up)
+			ch <- result{resp: resp, upstream: up, err: err}
+		}()
+	}
+
+	nextIdx := 0
+	completed := 0
 	var lastErr error
-	for _, upstream := range upstreams {
-		dialer := net.Dialer{Timeout: upstreamTimeout}
-		conn, err := dialer.DialContext(ctx, "udp", upstream)
-		if err != nil {
-			lastErr = err
-			continue
+
+	launch(nextIdx)
+	nextIdx++
+
+	timer := time.NewTimer(upstreamHedgeDelay)
+	defer timer.Stop()
+
+	for completed < len(upstreams) {
+		var timerC <-chan time.Time
+		if nextIdx < len(upstreams) {
+			timerC = timer.C
 		}
-		_ = conn.SetDeadline(time.Now().Add(upstreamTimeout))
-		if _, err := conn.Write(query); err != nil {
-			_ = conn.Close()
-			lastErr = err
-			continue
+		select {
+		case res := <-ch:
+			completed++
+			if res.err == nil {
+				return res.resp, res.upstream, nil
+			}
+			lastErr = res.err
+			if nextIdx < len(upstreams) {
+				launch(nextIdx)
+				nextIdx++
+				if nextIdx < len(upstreams) {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(upstreamHedgeDelay)
+				}
+			}
+		case <-timerC:
+			if nextIdx < len(upstreams) {
+				launch(nextIdx)
+				nextIdx++
+				if nextIdx < len(upstreams) {
+					timer.Reset(upstreamHedgeDelay)
+				}
+			}
+		case <-hctx.Done():
+			if lastErr == nil {
+				lastErr = hctx.Err()
+			}
+			return nil, "", lastErr
 		}
-		buf := make([]byte, udpBufferSize)
-		n, err := conn.Read(buf)
-		_ = conn.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if n < 12 {
-			lastErr = dnsmsg.ErrPacketTooShort
-			continue
-		}
-		return buf[:n], upstream, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all upstream servers failed")
 	}
 	return nil, "", lastErr
+}
+
+func querySingleUDP(ctx context.Context, query []byte, upstream string) ([]byte, error) {
+	dialer := net.Dialer{Timeout: upstreamTimeout}
+	conn, err := dialer.DialContext(ctx, "udp", upstream)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stop()
+	defer conn.Close()
+
+	deadline := time.Now().Add(upstreamTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+
+	bp := udpBufPool.Get().(*[]byte)
+	buf := *bp
+	n, err := conn.Read(buf)
+	if err != nil {
+		udpBufPool.Put(bp)
+		return nil, err
+	}
+	if n < 12 {
+		udpBufPool.Put(bp)
+		return nil, dnsmsg.ErrPacketTooShort
+	}
+	resp := make([]byte, n)
+	copy(resp, buf[:n])
+	udpBufPool.Put(bp)
+	return resp, nil
 }
 
 func (s *Server) forwardTCP(ctx context.Context, query []byte, upstreams []string) ([]byte, string, error) {

@@ -108,3 +108,16 @@ func TestFetcher(t *testing.T) {
 		t.Fatalf("expected error for ftp URL")
 	}
 }
+
+func BenchmarkDomainNormalize(b *testing.B) {
+	inputs := []string{
+		"ads.doubleclick.net",
+		"  Sub.Tracker.EXAMPLE.COM. ",
+		"127.0.0.1",
+		"_dmarc.example.org",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		DomainNormalize(inputs[i%len(inputs)])
+	}
+}
