@@ -32,7 +32,7 @@ A lightweight Go Pi-hole-style DNS network blocker with an embedded web interfac
 ### Development / Unprivileged Port (`:5300`)
 
 ```bash
-go run ./cmd/void
+go run .
 ```
 
 Then open `http://localhost:8080` in your browser.
@@ -46,7 +46,7 @@ dig @127.0.0.1 -p 5300 example.com
 ### Build Single Binary
 
 ```bash
-go build -o void ./cmd/void
+go build -o void .
 ./void -dns-addr :5300 -http-addr :8080 -data-dir ./data
 ```
 
@@ -63,6 +63,23 @@ Binding port `53` requires elevated privileges:
   sudo setcap 'cap_net_bind_service=+ep' ./void
   ./void -dns-addr :53 -http-addr :8080 -data-dir ./data
   ```
+
+### Deploy to a Mac mini (LaunchDaemon)
+
+Deploy Void to a remote Mac mini over SSH (auto-detects `arm64`/`amd64`, cross-compiles, installs `/usr/local/bin/void`, and registers `/Library/LaunchDaemons/com.void.dns.plist` on port `:53`):
+
+```bash
+make deploy HOST=user@<mac-mini-ip>
+# Or invoke the script directly (add --copy-db to seed your local void.db):
+./scripts/deploy-macos.sh user@<mac-mini-ip> --copy-db
+```
+
+Or install/uninstall locally on the Mac itself:
+
+```bash
+sudo ./scripts/install-macos.sh --binary ./void
+sudo ./scripts/install-macos.sh --uninstall
+```
 
 ### CLI Flags & Environment Variables
 

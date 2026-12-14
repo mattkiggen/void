@@ -13,12 +13,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mattkiggen/void/internal/blocker"
-	"github.com/mattkiggen/void/internal/blocklist"
-	"github.com/mattkiggen/void/internal/dnsmsg"
-	"github.com/mattkiggen/void/internal/dnsserver"
-	"github.com/mattkiggen/void/internal/stats"
-	"github.com/mattkiggen/void/internal/store"
+	"github.com/mattkiggen/void/blocker"
+	"github.com/mattkiggen/void/blocklist"
+	"github.com/mattkiggen/void/dnsmsg"
+	"github.com/mattkiggen/void/dnsserver"
+	"github.com/mattkiggen/void/stats"
+	"github.com/mattkiggen/void/store"
 )
 
 //go:embed static/*
@@ -128,29 +128,62 @@ func (s *Server) RebuildBlocker() error {
 	return nil
 }
 
-// RefreshAllBlocklists fetches and parses all enabled blocklists, updates store metadata,
-// rebuilds the blocker snapshot, and flushes the DNS cache.
+// RebuildManualRules reloads only manual allow/block rules into the blocker without
+// re-reading blocklist domain caches from SQLite.
+func (s *Server) RebuildManualRules() {
+	s.blocker.RebuildRules(s.store.ListRules())
+}
+
+// RefreshAllBlocklists fetches and parses all enabled blocklists concurrently,
+// updates store metadata, rebuilds the blocker snapshot once, and flushes the DNS cache.
 func (s *Server) RefreshAllBlocklists(ctx context.Context) []store.Blocklist {
 	lists := s.store.ListBlocklists()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+
 	for _, bl := range lists {
 		if !bl.Enabled {
 			continue
 		}
-		_, _ = s.refreshSingle(ctx, bl.ID)
+		id := bl.ID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			_, _ = s.fetchAndStoreSingle(ctx, id)
+		}()
 	}
+	wg.Wait()
+
+	_ = s.RebuildBlocker()
+	s.flushCache()
 	return s.store.ListBlocklists()
 }
 
 func (s *Server) refreshSingle(ctx context.Context, id string) (store.Blocklist, error) {
-	s.refreshMu.Lock()
-	defer s.refreshMu.Unlock()
+	updated, fetchErr := s.fetchAndStoreSingle(ctx, id)
+	if fetchErr != nil {
+		return updated, fetchErr
+	}
+	if err := s.RebuildBlocker(); err != nil {
+		return updated, err
+	}
+	s.flushCache()
+	return updated, nil
+}
 
+func (s *Server) fetchAndStoreSingle(ctx context.Context, id string) (store.Blocklist, error) {
 	bl, err := s.store.GetBlocklist(id)
 	if err != nil {
 		return store.Blocklist{}, err
 	}
 
 	parsed, fetchErr := s.fetcher.Fetch(ctx, bl.URL)
+
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
 	if fetchErr != nil {
 		updated, err := s.store.UpdateBlocklist(id, func(item *store.Blocklist) error {
 			item.LastError = fetchErr.Error()
@@ -176,11 +209,6 @@ func (s *Server) refreshSingle(ctx context.Context, id string) (store.Blocklist,
 	if err != nil {
 		return store.Blocklist{}, err
 	}
-
-	if err := s.RebuildBlocker(); err != nil {
-		return updated, err
-	}
-	s.flushCache()
 	return updated, nil
 }
 
@@ -193,11 +221,7 @@ func (s *Server) flushCache() {
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	enabled, pausedUntil := s.blocker.ProtectionStatus()
 	settings := s.store.GetSettings()
-	sum, err := s.stats.Summary()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	totals := s.stats.QuickTotals()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"protection_enabled":    enabled,
 		"paused_until":          pausedUntil,
@@ -206,9 +230,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"block_mode":            settings.BlockMode,
 		"cache_enabled":         settings.CacheEnabled,
 		"cache_entries":         s.cacheLen(),
-		"total_queries":         sum.TotalQueries,
-		"blocked_queries":       sum.BlockedQueries,
-		"block_percentage":      sum.BlockPercentage,
+		"total_queries":         totals.TotalQueries,
+		"blocked_queries":       totals.BlockedQueries,
+		"block_percentage":      totals.BlockPercentage,
 	})
 }
 
@@ -444,10 +468,7 @@ func (s *Server) handleAddRule(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.RebuildBlocker(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	s.RebuildManualRules()
 	s.flushCache()
 	writeJSON(w, http.StatusCreated, rule)
 }
@@ -500,10 +521,7 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.RebuildBlocker(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	s.RebuildManualRules()
 	s.flushCache()
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -514,10 +532,7 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
-	if err := s.RebuildBlocker(); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	s.RebuildManualRules()
 	s.flushCache()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }

@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mattkiggen/void/internal/blocker"
-	"github.com/mattkiggen/void/internal/blocklist"
-	"github.com/mattkiggen/void/internal/dnsmsg"
-	"github.com/mattkiggen/void/internal/stats"
-	"github.com/mattkiggen/void/internal/store"
+	"github.com/mattkiggen/void/blocker"
+	"github.com/mattkiggen/void/blocklist"
+	"github.com/mattkiggen/void/dnsmsg"
+	"github.com/mattkiggen/void/stats"
+	"github.com/mattkiggen/void/store"
 )
 
 type mockUpstream struct {
@@ -191,10 +191,11 @@ func TestServerForwardCacheBlockAndPause(t *testing.T) {
 			},
 		},
 	)
-	col, err := stats.New(st.DB())
+	col, err := stats.NewWithReadDB(st.DB(), st.ReadDB())
 	if err != nil {
 		t.Fatalf("stats.New: %v", err)
 	}
+	defer col.Close()
 	srv := New("127.0.0.1:0", st, blk, col)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -286,5 +287,155 @@ func TestServerForwardCacheBlockAndPause(t *testing.T) {
 	}
 	if len(logs) != 9 {
 		t.Fatalf("expected 9 query log rows, got %d", len(logs))
+	}
+}
+
+func TestServerHedgedUDPFailover(t *testing.T) {
+	// Upstream 1 blackholes all packets; upstream 2 responds immediately.
+	blackhole, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	defer blackhole.Close()
+
+	goodUp := startMockUpstream(t)
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	defer st.Close()
+	_, err = st.UpdateSettings(store.Settings{
+		Upstreams:            []string{blackhole.LocalAddr().String(), goodUp.addr},
+		BlockMode:            dnsmsg.BlockModeNull,
+		CacheEnabled:         true,
+		RefreshIntervalHours: 24,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	blk := blocker.New()
+	col, err := stats.NewWithReadDB(st.DB(), st.ReadDB())
+	if err != nil {
+		t.Fatalf("stats.New: %v", err)
+	}
+	defer col.Close()
+
+	srv := New("127.0.0.1:0", st, blk, col)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	start := time.Now()
+	resp := queryUDP(t, srv.Addr(), 0x1010, "hedged.example.com", dnsmsg.TypeA)
+	elapsed := time.Since(start)
+
+	if !bytes.Equal(resp[len(resp)-4:], []byte{93, 184, 216, 34}) {
+		t.Fatalf("expected upstream IP 93.184.216.34, got %v", resp[len(resp)-4:])
+	}
+	if elapsed >= 800*time.Millisecond {
+		t.Fatalf("hedged failover took too long: %v (expected < 800ms)", elapsed)
+	}
+}
+
+func TestServerSingleflightCoalescing(t *testing.T) {
+	slowConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen slow upstream: %v", err)
+	}
+	defer slowConn.Close()
+
+	var hits atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, peer, err := slowConn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			hits.Add(1)
+			pkt := make([]byte, n)
+			copy(pkt, buf[:n])
+			go func(req []byte, addr net.Addr) {
+				time.Sleep(100 * time.Millisecond)
+				resp := make([]byte, len(req)+16)
+				copy(resp, req)
+				binary.BigEndian.PutUint16(resp[2:4], 0x8180)
+				binary.BigEndian.PutUint16(resp[6:8], 1)
+				ans := resp[len(req):]
+				binary.BigEndian.PutUint16(ans[0:2], 0xC00C)
+				binary.BigEndian.PutUint16(ans[2:4], dnsmsg.TypeA)
+				binary.BigEndian.PutUint16(ans[4:6], dnsmsg.ClassIN)
+				binary.BigEndian.PutUint32(ans[6:10], 60)
+				binary.BigEndian.PutUint16(ans[10:12], 4)
+				ans[12], ans[13], ans[14], ans[15] = 1, 2, 3, 4
+				_, _ = slowConn.WriteTo(resp, addr)
+			}(pkt, peer)
+		}
+	}()
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	defer st.Close()
+	_, err = st.UpdateSettings(store.Settings{
+		Upstreams:            []string{slowConn.LocalAddr().String()},
+		BlockMode:            dnsmsg.BlockModeNull,
+		CacheEnabled:         true,
+		RefreshIntervalHours: 24,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings: %v", err)
+	}
+
+	blk := blocker.New()
+	col, err := stats.NewWithReadDB(st.DB(), st.ReadDB())
+	if err != nil {
+		t.Fatalf("stats.New: %v", err)
+	}
+	defer col.Close()
+
+	srv := New("127.0.0.1:0", st, blk, col)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer srv.Close()
+
+	const concurrent = 10
+	type clientResult struct {
+		wantID uint16
+		gotID  uint16
+		ip     [4]byte
+	}
+	results := make(chan clientResult, concurrent)
+	for i := 0; i < concurrent; i++ {
+		txID := uint16(0x2000 + i)
+		go func(id uint16) {
+			resp := queryUDP(t, srv.Addr(), id, "coalesce.example.com", dnsmsg.TypeA)
+			hdr, _ := dnsmsg.ParseHeader(resp)
+			var ip [4]byte
+			copy(ip[:], resp[len(resp)-4:])
+			results <- clientResult{wantID: id, gotID: hdr.ID, ip: ip}
+		}(txID)
+	}
+
+	for i := 0; i < concurrent; i++ {
+		r := <-results
+		if r.gotID != r.wantID {
+			t.Fatalf("mismatched TX ID: got 0x%x, want 0x%x", r.gotID, r.wantID)
+		}
+		if r.ip != [4]byte{1, 2, 3, 4} {
+			t.Fatalf("unexpected IP %v", r.ip)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected singleflight to coalesce 10 concurrent misses into 1 upstream hit, got %d", hits.Load())
 	}
 }

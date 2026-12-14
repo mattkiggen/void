@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,6 +130,9 @@ func TestCollectorSQLitePersistenceAndQueries(t *testing.T) {
 	}
 
 	// Reopen DB to verify persistence and unlimited retention.
+	if err := c.Close(); err != nil {
+		t.Fatalf("c.Close: %v", err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -138,6 +142,7 @@ func TestCollectorSQLitePersistenceAndQueries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen New: %v", err)
 	}
+	defer c2.Close()
 
 	sum2, err := c2.Summary()
 	if err != nil {
@@ -176,4 +181,98 @@ func TestCollectorSQLitePersistenceAndQueries(t *testing.T) {
 	if s.TotalQueries != 0 || len(logsAfterClear) != 0 {
 		t.Fatalf("expected empty stats after Clear")
 	}
+}
+
+func TestCollectorQuickTotalsAndConcurrentFlush(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "void.db")
+	db := openTestDB(t, dbPath)
+	defer db.Close()
+
+	c, err := New(db)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer c.Close()
+
+	const workers = 8
+	const perWorker = 50
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				st := StatusAllowed
+				if i%4 == 0 {
+					st = StatusBlocked
+				} else if i%4 == 1 {
+					st = StatusCached
+				}
+				c.Record(QueryEntry{
+					ClientIP:   "10.0.0.1",
+					Domain:     fmt.Sprintf("host-%d-%d.test", id, i),
+					QType:      "A",
+					Status:     st,
+					Reason:     "test",
+					DurationMs: 2.0,
+				})
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	totals := c.QuickTotals()
+	if totals.TotalQueries != workers*perWorker {
+		t.Fatalf("QuickTotals TotalQueries = %d, want %d", totals.TotalQueries, workers*perWorker)
+	}
+
+	c.Flush()
+	sum, err := c.Summary()
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if sum.TotalQueries != workers*perWorker {
+		t.Fatalf("Summary TotalQueries = %d, want %d", sum.TotalQueries, workers*perWorker)
+	}
+}
+
+func BenchmarkCollectorRecord(b *testing.B) {
+	dbPath := filepath.Join(b.TempDir(), "bench.db")
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	c, err := New(db)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+
+	entry := QueryEntry{
+		Timestamp:  time.Now().UTC(),
+		ClientIP:   "192.168.1.10",
+		Domain:     "example.com",
+		QType:      "A",
+		Status:     StatusCached,
+		Reason:     "cache",
+		DurationMs: 0.02,
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Record(entry)
+	}
+	b.StopTimer()
 }

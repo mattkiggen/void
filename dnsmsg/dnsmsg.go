@@ -163,14 +163,11 @@ func ParseQuery(pkt []byte) (*Message, error) {
 		qclass := binary.BigEndian.Uint16(pkt[nextOff+2 : nextOff+4])
 		qEnd := nextOff + 4
 
-		raw := make([]byte, qEnd-qStart)
-		copy(raw, pkt[qStart:qEnd])
-
 		questions = append(questions, Question{
 			Name:  name,
 			Type:  qtype,
 			Class: qclass,
-			Raw:   raw,
+			Raw:   pkt[qStart:qEnd],
 		})
 		offset = qEnd
 	}
@@ -350,7 +347,8 @@ func readName(pkt []byte, start int) (string, int, error) {
 		return "", 0, ErrTruncated
 	}
 
-	var labels []string
+	var buf [maxNameBytes]byte
+	pos := 0
 	totalLen := 0
 	offset := start
 	nextOffset := 0
@@ -404,14 +402,25 @@ func readName(pkt []byte, start int) (string, int, error) {
 			return "", 0, ErrMalformedName
 		}
 
-		labels = append(labels, strings.ToLower(string(pkt[offset:offset+length])))
+		if pos > 0 {
+			buf[pos] = '.'
+			pos++
+		}
+		for i := 0; i < length; i++ {
+			c := pkt[offset+i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[pos] = c
+			pos++
+		}
 		offset += length
 	}
 
-	if len(labels) == 0 {
+	if pos == 0 {
 		return "", nextOffset, nil
 	}
-	return strings.Join(labels, "."), nextOffset, nil
+	return string(buf[:pos]), nextOffset, nil
 }
 
 func skipName(pkt []byte, start int) (int, error) {

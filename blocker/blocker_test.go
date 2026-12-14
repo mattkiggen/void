@@ -1,12 +1,13 @@
 package blocker
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/mattkiggen/void/internal/blocklist"
-	"github.com/mattkiggen/void/internal/store"
+	"github.com/mattkiggen/void/blocklist"
+	"github.com/mattkiggen/void/store"
 )
 
 func TestBlockerPrecedenceAndMatching(t *testing.T) {
@@ -131,4 +132,79 @@ func TestBlockerPauseAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestBlockerIndependentRulesAndListsRebuild(t *testing.T) {
+	b := New()
+	b.RebuildLists([]ListData{
+		{
+			List: store.Blocklist{ID: "l1", Name: "List1", Enabled: true},
+			Domains: &blocklist.ParsedList{
+				Exact:  []string{"exact-only.test", "overlap.test"},
+				Suffix: []string{"suffix.test"},
+			},
+		},
+	})
+
+	if got := b.TotalBlockedDomains(); got != 3 {
+		t.Fatalf("TotalBlockedDomains = %d, want 3", got)
+	}
+
+	// RebuildRules adds an overlapping manual block and a new manual block without touching lists.
+	b.RebuildRules([]store.ManualRule{
+		{ID: "r1", Domain: "overlap.test", Type: store.RuleTypeBlock, Enabled: true},
+		{ID: "r2", Domain: "manual-only.test", Type: store.RuleTypeBlock, Enabled: true},
+		{ID: "r3", Domain: "sub.suffix.test", Type: store.RuleTypeAllow, Enabled: true},
+	})
+
+	if got := b.TotalBlockedDomains(); got != 4 {
+		t.Fatalf("TotalBlockedDomains with overlap = %d, want 4", got)
+	}
+	if dec := b.Check("sub.suffix.test"); dec.Blocked || dec.Reason != "allow_manual" {
+		t.Fatalf("expected allow_manual, got %+v", dec)
+	}
+	if dec := b.Check("other.suffix.test"); !dec.Blocked || dec.Source != "List1" {
+		t.Fatalf("expected block from List1, got %+v", dec)
+	}
+	if dec := b.Check("manual-only.test"); !dec.Blocked || dec.Reason != "block_manual" {
+		t.Fatalf("expected block_manual, got %+v", dec)
+	}
+}
+
+func BenchmarkBlockerCheck(b *testing.B) {
+	blk := New()
+	suffix := make([]string, 50000)
+	for i := range suffix {
+		suffix[i] = fmt.Sprintf("ad-%d.example.net", i)
+	}
+	blk.RebuildLists([]ListData{
+		{
+			List:    store.Blocklist{ID: "l1", Name: "BenchList", Enabled: true},
+			Domains: &blocklist.ParsedList{Suffix: suffix},
+		},
+	})
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		blk.Check("sub.notblocked.example.org")
+	}
+}
+
+func BenchmarkBlockerRebuild(b *testing.B) {
+	blk := New()
+	suffix := make([]string, 50000)
+	for i := range suffix {
+		suffix[i] = fmt.Sprintf("ad-%d.example.net", i)
+	}
+	lists := []ListData{
+		{
+			List:    store.Blocklist{ID: "l1", Name: "BenchList", Enabled: true},
+			Domains: &blocklist.ParsedList{Suffix: suffix},
+		},
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		blk.RebuildLists(lists)
+	}
 }

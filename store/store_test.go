@@ -1,13 +1,17 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
-	"github.com/mattkiggen/void/internal/blocklist"
+	"github.com/mattkiggen/void/blocklist"
+	_ "modernc.org/sqlite"
 )
 
 func TestStoreLifecycleAndPersistence(t *testing.T) {
@@ -229,5 +233,101 @@ func TestNormalizeUpstream(t *testing.T) {
 		if (err == nil) != tc.ok || (tc.ok && got != tc.want) {
 			t.Errorf("NormalizeUpstream(%q) = (%q, %v), want (%q, ok=%v)", tc.in, got, err, tc.want, tc.ok)
 		}
+	}
+}
+
+func TestBlocklistBlobsRoundTripAndLegacyMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, dbFilename)
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)",
+	}).String()
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if err := initSQLite(db); err != nil {
+		_ = db.Close()
+		t.Fatalf("initSQLite: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO settings (id, block_mode, cache_enabled, refresh_interval_hours) VALUES (1, 'null', 1, 24)`,
+	); err != nil {
+		_ = db.Close()
+		t.Fatalf("insert settings: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO blocklists (id, name, url, enabled, domain_count, created_at) VALUES ('bl-legacy', 'Legacy', 'https://example.com/list.txt', 1, 3, ?)`,
+		time.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		_ = db.Close()
+		t.Fatalf("insert blocklist: %v", err)
+	}
+	for _, row := range [][2]string{
+		{"exact", "exact1.test"},
+		{"exact", "exact2.test"},
+		{"suffix", "suffix1.test"},
+	} {
+		if _, err := db.Exec(
+			`INSERT INTO blocklist_domains (blocklist_id, match_type, domain) VALUES ('bl-legacy', ?, ?)`,
+			row[0], row[1],
+		); err != nil {
+			_ = db.Close()
+			t.Fatalf("insert legacy domain: %v", err)
+		}
+	}
+	_ = db.Close()
+
+	// Opening Store should automatically migrate blocklist_domains -> blocklist_blobs.
+	st, err := New(dir)
+	if err != nil {
+		t.Fatalf("Store.New: %v", err)
+	}
+	defer st.Close()
+
+	if st.ReadDB() == nil || st.ReadDB() == st.DB() {
+		t.Fatalf("expected distinct ReadDB pool")
+	}
+	if snap := st.SettingsSnapshot(); snap == nil || snap.BlockMode != "null" {
+		t.Fatalf("unexpected SettingsSnapshot: %+v", snap)
+	}
+
+	loaded, err := st.LoadBlocklistDomains("bl-legacy")
+	if err != nil {
+		t.Fatalf("LoadBlocklistDomains: %v", err)
+	}
+	slices.Sort(loaded.Exact)
+	if !slices.Equal(loaded.Exact, []string{"exact1.test", "exact2.test"}) || !slices.Equal(loaded.Suffix, []string{"suffix1.test"}) {
+		t.Fatalf("migrated blob mismatch: %+v", loaded)
+	}
+
+	var legacyRows, blobRows int
+	if err := st.ReadDB().QueryRow("SELECT COUNT(*) FROM blocklist_domains").Scan(&legacyRows); err != nil {
+		t.Fatalf("count legacy rows: %v", err)
+	}
+	if err := st.ReadDB().QueryRow("SELECT COUNT(*) FROM blocklist_blobs").Scan(&blobRows); err != nil {
+		t.Fatalf("count blob rows: %v", err)
+	}
+	if legacyRows != 0 || blobRows != 1 {
+		t.Fatalf("expected 0 legacy rows and 1 blob row, got legacy=%d blob=%d", legacyRows, blobRows)
+	}
+
+	// Saving empty list clears blob cleanly.
+	if err := st.SaveBlocklistDomains("bl-legacy", &blocklist.ParsedList{}); err != nil {
+		t.Fatalf("SaveBlocklistDomains empty: %v", err)
+	}
+	empty, err := st.LoadBlocklistDomains("bl-legacy")
+	if err != nil {
+		t.Fatalf("LoadBlocklistDomains empty: %v", err)
+	}
+	if empty.TotalCount() != 0 {
+		t.Fatalf("expected 0 domains after empty save, got %d", empty.TotalCount())
 	}
 }

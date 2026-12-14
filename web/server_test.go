@@ -7,10 +7,10 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/mattkiggen/void/internal/blocker"
-	"github.com/mattkiggen/void/internal/dnsserver"
-	"github.com/mattkiggen/void/internal/stats"
-	"github.com/mattkiggen/void/internal/store"
+	"github.com/mattkiggen/void/blocker"
+	"github.com/mattkiggen/void/dnsserver"
+	"github.com/mattkiggen/void/stats"
+	"github.com/mattkiggen/void/store"
 )
 
 func setupTestWeb(t *testing.T) (*Server, http.Handler) {
@@ -21,10 +21,11 @@ func setupTestWeb(t *testing.T) (*Server, http.Handler) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	blk := blocker.New()
-	col, err := stats.New(st.DB())
+	col, err := stats.NewWithReadDB(st.DB(), st.ReadDB())
 	if err != nil {
 		t.Fatalf("stats.New: %v", err)
 	}
+	t.Cleanup(func() { _ = col.Close() })
 	dns := dnsserver.New("127.0.0.1:0", st, blk, col)
 	srv := New(":0", ":5300", st, blk, col, dns)
 	return srv, srv.Handler()
