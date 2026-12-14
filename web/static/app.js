@@ -27,6 +27,8 @@
     blocklists: [],
     presets: [],
     rules: [],
+    clientNames: {},
+    editingClientIP: '',
     pausedUntil: null,
     protectionEnabled: true,
     pollTimer: null,
@@ -252,6 +254,7 @@
     try {
       const data = await api('/api/stats');
       const sum = data.summary || {};
+      state.clientNames = data.client_names || {};
       updateProtectionUI(data.protection_enabled);
 
       const totalQueries = Number(sum.total_queries || 0);
@@ -380,10 +383,21 @@
     `;
   }
 
+  // Renders a client as a button that opens the naming dialog. Named clients keep their IP visible.
+  function clientButton(ip) {
+    const name = state.clientNames[ip];
+    const label = name
+      ? `<span class="client-name truncate">${escapeHtml(name)}</span><span class="client-ip mono">${escapeHtml(ip)}</span>`
+      : `<span class="mono truncate">${escapeHtml(ip)}</span>`;
+    const title = name ? `Rename ${name} (${ip})` : `Name ${ip}`;
+    return `<button type="button" class="client-btn" data-name-client="${escapeHtml(ip)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${label}</button>`;
+  }
+
   function renderCountTable(tbodyId, items, emptyMsg, barKind = 'clients') {
     const tbody = document.getElementById(tbodyId);
     if (shouldPreserveSelection(tbody)) return;
-    const sig = JSON.stringify(items);
+    const isClients = barKind === 'clients';
+    const sig = JSON.stringify(isClients ? [items, state.clientNames] : items);
     if (tbody.dataset.sig === sig) return;
     tbody.dataset.sig = sig;
     if (!items.length) {
@@ -398,7 +412,7 @@
           <td class="mono">
             <div class="rank-cell">
               <div class="domain-cell">
-                <span class="truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+                ${isClients ? clientButton(item.name) : `<span class="truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>`}
                 <button type="button" class="copy-btn" data-copy="${escapeHtml(item.name)}" title="Copy" aria-label="Copy ${escapeHtml(item.name)}">Copy</button>
               </div>
               <div class="rank-bar-track" aria-hidden="true">
@@ -792,6 +806,7 @@
         search: state.logSearch,
       });
       const data = await api(`/api/logs?${params.toString()}`);
+      state.clientNames = data.client_names || {};
       renderLogs(data.logs || []);
     } catch (err) {
       console.error(err);
@@ -801,7 +816,7 @@
   function renderLogs(logs) {
     const tbody = document.getElementById('logs-body');
     if (shouldPreserveSelection(tbody)) return;
-    const sig = JSON.stringify(logs);
+    const sig = JSON.stringify([logs, state.clientNames]);
     if (tbody.dataset.sig === sig) return;
     tbody.dataset.sig = sig;
     if (!logs.length) {
@@ -828,7 +843,7 @@
       return `
         <tr class="${isError ? 'row-error' : ''}">
           <td class="mono">${escapeHtml(formatTime(e.timestamp))}</td>
-          <td class="mono">${escapeHtml(e.client_ip || '-')}</td>
+          <td>${e.client_ip ? clientButton(e.client_ip) : '-'}</td>
           <td class="mono">
             <div class="domain-cell">
               <span class="truncate" title="${escapeHtml(e.domain)}">${escapeHtml(e.domain)}</span>
@@ -1032,6 +1047,47 @@
       copyText(copyBtn.dataset.copy);
     }
   });
+
+  // Client naming dialog
+  const clientDialog = document.getElementById('client-dialog');
+  const clientNameInput = document.getElementById('client-name');
+
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-name-client]');
+    if (!btn) return;
+    const ip = btn.dataset.nameClient;
+    state.editingClientIP = ip;
+    document.getElementById('client-dialog-ip').textContent = ip;
+    clientNameInput.value = state.clientNames[ip] || '';
+    document.getElementById('btn-remove-client-name').hidden = !state.clientNames[ip];
+    clientDialog.showModal();
+    clientNameInput.select();
+  });
+
+  async function saveClientName(name) {
+    const ip = state.editingClientIP;
+    const path = `/api/clients/${encodeURIComponent(ip)}`;
+    try {
+      if (name) {
+        await api(path, { method: 'PUT', body: JSON.stringify({ name }) });
+      } else if (state.clientNames[ip]) {
+        await api(path, { method: 'DELETE' });
+      }
+      clientDialog.close();
+      showToast(name ? `${ip} is now ${name}` : `${ip} has no name`, 'success');
+      if (state.activeTab === 'logs') loadLogs();
+      else loadDashboard();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  document.getElementById('form-client-name').addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveClientName(clientNameInput.value.trim());
+  });
+  document.getElementById('btn-remove-client-name').addEventListener('click', () => saveClientName(''));
+  document.getElementById('btn-cancel-client-name').addEventListener('click', () => clientDialog.close());
 
   // Navigation events
   document.querySelectorAll('.nav-tab').forEach(btn => {

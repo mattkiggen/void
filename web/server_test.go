@@ -234,3 +234,50 @@ func TestWebUIAndAPIEndpoints(t *testing.T) {
 		t.Fatalf("expected 0 logs after DELETE /api/logs, got %d", len(logsPayload.Logs))
 	}
 }
+
+func TestClientNamesEndpoints(t *testing.T) {
+	srv, h := setupTestWeb(t)
+	for _, ip := range []string{"192.168.1.10", "192.168.1.11"} {
+		srv.stats.Record(stats.QueryEntry{ClientIP: ip, Domain: "example.com", Status: stats.StatusAllowed})
+	}
+
+	rr := doReq(t, h, http.MethodPut, "/api/clients/192.168.1.10", map[string]any{"name": "Matt's iPhone"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	// Zoned IPv6 addresses arrive percent-encoded.
+	rr = doReq(t, h, http.MethodPut, "/api/clients/fe80%3A%3A1%25en0", map[string]any{"name": "TV"})
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT zoned IPv6 code=%d body=%s", rr.Code, rr.Body.String())
+	}
+	if rr = doReq(t, h, http.MethodPut, "/api/clients/nope", map[string]any{"name": "x"}); rr.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid IP code=%d", rr.Code)
+	}
+
+	var logs struct {
+		Logs        []stats.QueryEntry `json:"logs"`
+		ClientNames map[string]string  `json:"client_names"`
+	}
+	rr = doReq(t, h, http.MethodGet, "/api/logs?search=IPHONE", nil)
+	if err := json.Unmarshal(rr.Body.Bytes(), &logs); err != nil {
+		t.Fatalf("decode logs: %v", err)
+	}
+	if len(logs.Logs) != 1 || logs.Logs[0].ClientIP != "192.168.1.10" {
+		t.Fatalf("search by name returned %+v", logs.Logs)
+	}
+	if logs.ClientNames["192.168.1.10"] != "Matt's iPhone" || logs.ClientNames["fe80::1%en0"] != "TV" {
+		t.Fatalf("unexpected client_names %+v", logs.ClientNames)
+	}
+
+	rr = doReq(t, h, http.MethodGet, "/api/stats", nil)
+	if !bytes.Contains(rr.Body.Bytes(), []byte(`"192.168.1.10":"Matt's iPhone"`)) {
+		t.Fatalf("stats response is missing client names: %s", rr.Body.String())
+	}
+
+	if rr = doReq(t, h, http.MethodDelete, "/api/clients/192.168.1.10", nil); rr.Code != http.StatusOK {
+		t.Fatalf("DELETE code=%d", rr.Code)
+	}
+	if rr = doReq(t, h, http.MethodDelete, "/api/clients/192.168.1.10", nil); rr.Code != http.StatusNotFound {
+		t.Fatalf("second DELETE code=%d", rr.Code)
+	}
+}

@@ -258,7 +258,7 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>Client IP</th><th class="num">Queries</th></tr>
+                <tr><th>Client</th><th class="num">Queries</th></tr>
               </thead>
               <tbody id="top-clients-body">
                 <tr><td colspan="2" class="empty">No client activity yet</td></tr>
@@ -499,6 +499,22 @@
       </div>
     </section>
   </main>
+
+  <dialog id="client-dialog" class="dialog" aria-labelledby="client-dialog-title">
+    <form id="form-client-name">
+      <h2 id="client-dialog-title">Name this client</h2>
+      <p id="client-dialog-ip" class="card-sub mono"></p>
+      <div class="field">
+        <label for="client-name">Name</label>
+        <input id="client-name" type="text" maxlength="64" placeholder="Living room TV" autocomplete="off" />
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="btn-remove-client-name" class="btn btn-danger">Remove name</button>
+        <button type="button" id="btn-cancel-client-name" class="btn btn-secondary">Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
   <script src="/app.js"></script>

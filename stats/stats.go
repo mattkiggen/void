@@ -428,7 +428,8 @@ func (c *Collector) QuickTotals() Totals {
 }
 
 // QueryLogs returns up to limit newest-first query log entries matching statusFilter and search.
-func (c *Collector) QueryLogs(limit int, statusFilter, search string) ([]QueryEntry, error) {
+// Entries from searchIPs also count as search matches, so callers can search by client name.
+func (c *Collector) QueryLogs(limit int, statusFilter, search string, searchIPs ...string) ([]QueryEntry, error) {
 	if c.pending.Load() > 0 {
 		c.Flush()
 	}
@@ -449,8 +450,15 @@ func (c *Collector) QueryLogs(limit int, statusFilter, search string) ([]QueryEn
 		args = append(args, statusFilter)
 	}
 	if search != "" {
-		clauses = append(clauses, "(INSTR(LOWER(domain), ?) > 0 OR INSTR(LOWER(client_ip), ?) > 0 OR INSTR(LOWER(source), ?) > 0)")
+		clause := "INSTR(LOWER(domain), ?) > 0 OR INSTR(LOWER(client_ip), ?) > 0 OR INSTR(LOWER(source), ?) > 0"
 		args = append(args, search, search, search)
+		if len(searchIPs) > 0 {
+			clause += " OR client_ip IN (?" + strings.Repeat(", ?", len(searchIPs)-1) + ")"
+			for _, ip := range searchIPs {
+				args = append(args, ip)
+			}
+		}
+		clauses = append(clauses, "("+clause+")")
 	}
 
 	query := "SELECT id, timestamp_unix_ns, client_ip, domain, qtype, status, reason, source, duration_ms FROM query_logs"
