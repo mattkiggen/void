@@ -23,6 +23,7 @@ A lightweight Go Pi-hole-style DNS network blocker with an embedded web interfac
 - **Embedded Web UI**:
   - **Dashboard**: KPI metrics, 60-minute stacked bar chart, top blocked domains, top clients, quick pause/resume controls.
   - **Query Log**: Real-time filterable DNS query log with one-click **Block** / **Allow** buttons.
+  - **Client Names**: Click any client IP in Top Clients or the Query Log to name it. The log can be searched by name. Names belong to the IP, so reserve addresses in your router's DHCP settings to keep them accurate.
   - **Blocklists**: Add custom URLs or one-click popular lists (StevenBlack, OISD Small, AdGuard DNS Filter, HaGeZi Light), toggle, refresh, or delete.
   - **Manual Rules**: Add/toggle/delete exact or wildcard allow and block rules.
   - **Settings & Test**: Configure upstream DNS servers, blocking mode, cache toggle/flush, auto-refresh interval, and test any domain live.

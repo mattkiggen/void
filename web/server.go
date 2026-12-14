@@ -79,6 +79,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/rules/{id}", s.handleUpdateRule)
 	mux.HandleFunc("DELETE /api/rules/{id}", s.handleDeleteRule)
 
+	mux.HandleFunc("GET /api/clients", s.handleListClients)
+	mux.HandleFunc("PUT /api/clients/{ip}", s.handleSetClientName)
+	mux.HandleFunc("DELETE /api/clients/{ip}", s.handleDeleteClient)
+
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	mux.HandleFunc("POST /api/cache/flush", s.handleFlushCache)
@@ -278,6 +282,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	enabled, pausedUntil := s.blocker.ProtectionStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary":               sum,
+		"client_names":          clientNames(s.store.ListClients()),
 		"blocked_domains_count": s.blocker.TotalBlockedDomains(),
 		"protection_enabled":    enabled,
 		"paused_until":          pausedUntil,
@@ -295,13 +300,23 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	statusFilter := q.Get("status")
 	search := q.Get("search")
-	entries, err := s.stats.QueryLogs(limit, statusFilter, search)
+	clients := s.store.ListClients()
+	var searchIPs []string
+	if needle := strings.ToLower(strings.TrimSpace(search)); needle != "" {
+		for _, c := range clients {
+			if strings.Contains(strings.ToLower(c.Name), needle) {
+				searchIPs = append(searchIPs, c.IP)
+			}
+		}
+	}
+	entries, err := s.stats.QueryLogs(limit, statusFilter, search, searchIPs...)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"logs": entries,
+		"logs":         entries,
+		"client_names": clientNames(clients),
 	})
 }
 
@@ -535,6 +550,46 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 	s.RebuildManualRules()
 	s.flushCache()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
+}
+
+// clientNames indexes named clients by IP for the UI to label addresses with.
+func clientNames(clients []store.Client) map[string]string {
+	names := make(map[string]string, len(clients))
+	for _, c := range clients {
+		names[c.IP] = c.Name
+	}
+	return names
+}
+
+func (s *Server) handleListClients(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"clients": s.store.ListClients(),
+	})
+}
+
+func (s *Server) handleSetClientName(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	client, err := s.store.SetClientName(r.PathValue("ip"), body.Name)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, client)
+}
+
+func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
+	ip := r.PathValue("ip")
+	if err := s.store.DeleteClient(ip); err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": ip})
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {

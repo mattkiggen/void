@@ -276,6 +276,10 @@ func initSQLite(db *sql.DB) error {
 		created_at TEXT NOT NULL,
 		UNIQUE (domain, type)
 	);
+	CREATE TABLE IF NOT EXISTS clients (
+		ip TEXT PRIMARY KEY,
+		name TEXT NOT NULL
+	);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("create store schema: %w", err)
