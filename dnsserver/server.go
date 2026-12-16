@@ -128,7 +128,8 @@ func (s *Server) Cache() *Cache {
 
 // Start binds UDP and TCP listeners and serves DNS requests until ctx is canceled or Close is called.
 func (s *Server) Start(ctx context.Context) error {
-	udpConn, err := net.ListenPacket("udp", s.addr)
+	lc := newListenConfig()
+	udpConn, err := lc.ListenPacket(ctx, "udp", s.addr)
 	if err != nil {
 		return fmt.Errorf("listen udp %s: %w", s.addr, err)
 	}
@@ -138,7 +139,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if udpAddr, ok := udpConn.LocalAddr().(*net.UDPAddr); ok {
 		tcpAddr = net.JoinHostPort(udpAddr.IP.String(), fmt.Sprintf("%d", udpAddr.Port))
 	}
-	tcpLn, err := net.Listen("tcp", tcpAddr)
+	tcpLn, err := lc.Listen(ctx, "tcp", tcpAddr)
 	if err != nil {
 		_ = udpConn.Close()
 		return fmt.Errorf("listen tcp %s: %w", tcpAddr, err)

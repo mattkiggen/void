@@ -82,6 +82,20 @@ sudo ./scripts/install-macos.sh --binary ./void
 sudo ./scripts/install-macos.sh --uninstall
 ```
 
+### Running Alongside Colima (macOS)
+
+When Colima runs with Apple's `vz` backend or `--network-address`, macOS `mDNSResponder` binds wildcard `*:53` for the VM bridge. To run Void on the same Mac, bind Void to your Mac's static LAN IP instead of wildcard `:53` (and optionally move the Web UI off `:8080`):
+
+```bash
+# Local install
+make install-local DNS_ADDR=192.168.1.10:53 HTTP_ADDR=:8053
+
+# Remote deploy
+make deploy HOST=user@192.168.1.10 DNS_ADDR=192.168.1.10:53 HTTP_ADDR=:8053
+```
+
+Void sets `SO_REUSEADDR` on both its UDP and TCP DNS listeners so binding a specific LAN IP succeeds regardless of whether Void or Colima starts first. Point your Mac's DNS settings to its LAN IP (`192.168.1.10`) rather than `127.0.0.1` so both host and container lookups resolve through Void.
+
 ### CLI Flags & Environment Variables
 
 | Flag | Env Var | Default | Description |
