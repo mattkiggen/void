@@ -20,6 +20,7 @@ const (
 	udpBufferSize       = 4096
 	upstreamTimeout     = 2500 * time.Millisecond
 	upstreamHedgeDelay  = 200 * time.Millisecond
+	udpResendInterval   = 500 * time.Millisecond
 	tcpClientTimeout    = 5 * time.Second
 	maxConcurrentConns  = 512
 	maxTCPMessageLength = 65535
@@ -298,6 +299,8 @@ func (s *Server) serveUDP(conn net.PacketConn) {
 				defer udpBufPool.Put(bufPtr)
 				resp := s.handleQuery(query, extractClientIP(peer), false)
 				if len(resp) > 0 {
+					// Cached or shared replies may be larger than this client accepts.
+					resp = dnsmsg.FitUDP(query, resp, udpBufferSize)
 					_, _ = conn.WriteTo(resp, peer)
 				}
 			}(bp, pkt, peerAddr)
@@ -483,6 +486,22 @@ func (s *Server) handleQuery(pkt []byte, clientIP string, useTCP bool) []byte {
 }
 
 func (s *Server) forwardUDP(ctx context.Context, query []byte, upstreams []string) ([]byte, string, error) {
+	return forwardHedged(ctx, query, upstreams, querySingleUDP)
+}
+
+func (s *Server) forwardTCP(ctx context.Context, query []byte, upstreams []string) ([]byte, string, error) {
+	return forwardHedged(ctx, query, upstreams, querySingleTCP)
+}
+
+// forwardHedged queries upstreams in order, starting the next one whenever the
+// previous fails or upstreamHedgeDelay passes, and returns the first response.
+// The whole attempt is bounded by upstreamTimeout.
+func forwardHedged(
+	ctx context.Context,
+	query []byte,
+	upstreams []string,
+	querySingle func(ctx context.Context, query []byte, upstream string) ([]byte, error),
+) ([]byte, string, error) {
 	if len(upstreams) == 0 {
 		return nil, "", errors.New("no upstream DNS servers configured")
 	}
@@ -491,7 +510,7 @@ func (s *Server) forwardUDP(ctx context.Context, query []byte, upstreams []strin
 
 	if len(upstreams) == 1 {
 		defer cancel()
-		resp, err := querySingleUDP(hctx, query, upstreams[0])
+		resp, err := querySingle(hctx, query, upstreams[0])
 		if err != nil {
 			return nil, "", err
 		}
@@ -513,7 +532,7 @@ func (s *Server) forwardUDP(ctx context.Context, query []byte, upstreams []strin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := querySingleUDP(hctx, query, up)
+			resp, err := querySingle(hctx, query, up)
 			ch <- result{resp: resp, upstream: up, err: err}
 		}()
 	}
@@ -574,97 +593,99 @@ func (s *Server) forwardUDP(ctx context.Context, query []byte, upstreams []strin
 	return nil, "", lastErr
 }
 
-func querySingleUDP(ctx context.Context, query []byte, upstream string) ([]byte, error) {
-	dialer := net.Dialer{Timeout: upstreamTimeout}
-	conn, err := dialer.DialContext(ctx, "udp", upstream)
-	if err != nil {
-		return nil, err
-	}
-	stop := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
-	defer stop()
-	defer conn.Close()
-
+// dialUpstream connects to upstream with the deadline of ctx applied. The
+// connection is closed early if ctx is canceled; call the returned func when done.
+func dialUpstream(ctx context.Context, network, upstream string) (net.Conn, time.Time, func(), error) {
 	deadline := time.Now().Add(upstreamTimeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.DialContext(ctx, network, upstream)
+	if err != nil {
+		return nil, time.Time{}, nil, err
+	}
 	_ = conn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	return conn, deadline, func() {
+		stop()
+		_ = conn.Close()
+	}, nil
+}
 
+// querySingleUDP sends query to upstream, resending it every udpResendInterval
+// until a response arrives or the deadline passes, so a lost packet does not
+// fail the lookup.
+func querySingleUDP(ctx context.Context, query []byte, upstream string) ([]byte, error) {
+	conn, deadline, done, err := dialUpstream(ctx, "udp", upstream)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+
+	bp := udpBufPool.Get().(*[]byte)
+	defer udpBufPool.Put(bp)
+	buf := *bp
+
+	for {
+		if _, err := conn.Write(query); err != nil {
+			return nil, err
+		}
+
+		// Resends share one socket, so a late reply to an earlier send still counts.
+		readUntil := time.Now().Add(udpResendInterval)
+		if readUntil.After(deadline) {
+			readUntil = deadline
+		}
+		_ = conn.SetReadDeadline(readUntil)
+
+		n, err := conn.Read(buf)
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() && time.Now().Before(deadline) {
+				continue
+			}
+			return nil, err
+		}
+		if n < 12 {
+			return nil, dnsmsg.ErrPacketTooShort
+		}
+		resp := make([]byte, n)
+		copy(resp, buf[:n])
+		return resp, nil
+	}
+}
+
+func querySingleTCP(ctx context.Context, query []byte, upstream string) ([]byte, error) {
+	conn, _, done, err := dialUpstream(ctx, "tcp", upstream)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+
+	var frame [2]byte
+	binary.BigEndian.PutUint16(frame[:], uint16(len(query)))
+	if _, err := conn.Write(frame[:]); err != nil {
+		return nil, err
+	}
 	if _, err := conn.Write(query); err != nil {
 		return nil, err
 	}
 
-	bp := udpBufPool.Get().(*[]byte)
-	buf := *bp
-	n, err := conn.Read(buf)
-	if err != nil {
-		udpBufPool.Put(bp)
+	if _, err := io.ReadFull(conn, frame[:]); err != nil {
 		return nil, err
 	}
-	if n < 12 {
-		udpBufPool.Put(bp)
-		return nil, dnsmsg.ErrPacketTooShort
+	respLen := int(binary.BigEndian.Uint16(frame[:]))
+	if respLen < 12 {
+		return nil, dnsmsg.ErrTruncated
 	}
-	resp := make([]byte, n)
-	copy(resp, buf[:n])
-	udpBufPool.Put(bp)
+	resp := make([]byte, respLen)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		return nil, err
+	}
 	return resp, nil
-}
-
-func (s *Server) forwardTCP(ctx context.Context, query []byte, upstreams []string) ([]byte, string, error) {
-	if len(upstreams) == 0 {
-		return nil, "", errors.New("no upstream DNS servers configured")
-	}
-
-	var lastErr error
-	for _, upstream := range upstreams {
-		dialer := net.Dialer{Timeout: upstreamTimeout}
-		conn, err := dialer.DialContext(ctx, "tcp", upstream)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		_ = conn.SetDeadline(time.Now().Add(upstreamTimeout))
-
-		var frame [2]byte
-		binary.BigEndian.PutUint16(frame[:], uint16(len(query)))
-		if _, err := conn.Write(frame[:]); err != nil {
-			_ = conn.Close()
-			lastErr = err
-			continue
-		}
-		if _, err := conn.Write(query); err != nil {
-			_ = conn.Close()
-			lastErr = err
-			continue
-		}
-
-		if _, err := io.ReadFull(conn, frame[:]); err != nil {
-			_ = conn.Close()
-			lastErr = err
-			continue
-		}
-		respLen := int(binary.BigEndian.Uint16(frame[:]))
-		if respLen < 12 || respLen > maxTCPMessageLength {
-			_ = conn.Close()
-			lastErr = dnsmsg.ErrTruncated
-			continue
-		}
-		resp := make([]byte, respLen)
-		if _, err := io.ReadFull(conn, resp); err != nil {
-			_ = conn.Close()
-			lastErr = err
-			continue
-		}
-		_ = conn.Close()
-		return resp, upstream, nil
-	}
-	if lastErr == nil {
-		lastErr = errors.New("all upstream servers failed")
-	}
-	return nil, "", lastErr
 }
 
 func extractClientIP(addr net.Addr) string {
