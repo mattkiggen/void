@@ -1,4 +1,7 @@
 guard
-data/
-void
+/data/
+/void
+/artifacts/
+bin/
+obj/
 .DS_Store
