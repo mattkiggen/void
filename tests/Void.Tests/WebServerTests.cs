@@ -163,6 +163,9 @@ public sealed class WebServerTests : IAsyncLifetime
         if (body is not null)
         {
             request.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            // The server rejects a body that is too large without reading it. Waiting for its go-ahead keeps the
+            // client from still sending when the connection closes, which would hide the response.
+            request.Headers.ExpectContinue = true;
         }
         using var response = await _client.SendAsync(request, TestContext.Current.CancellationToken);
         var text = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
