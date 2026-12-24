@@ -101,16 +101,18 @@ elif [[ "$ARCH" != "arm64" && "$ARCH" != "amd64" ]]; then
   exit 1
 fi
 
-TMP_BIN="$(mktemp "${TMPDIR:-/tmp}/void-darwin-${ARCH}.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/void-darwin-${ARCH}.XXXXXX")"
+TMP_BIN="${TMP_DIR}/void"
 cleanup() {
-  rm -f "$TMP_BIN"
+  rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
 
 echo "Building Void for darwin/${ARCH}..."
 (
   cd "$REPO_ROOT"
-  GOOS=darwin GOARCH="$ARCH" go build -o "$TMP_BIN" .
+  # .NET calls the amd64 architecture x64.
+  dotnet publish src/Void -c Release -r "osx-${ARCH/amd64/x64}" -o "$TMP_DIR"
 )
 
 echo "Uploading binary and installer to ${HOST}..."

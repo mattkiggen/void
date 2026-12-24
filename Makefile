@@ -5,10 +5,13 @@ HTTP_ADDR ?= :8080
 DATA_DIR ?= /var/lib/void
 
 build:
-	go build -o void .
+	dotnet publish src/Void -c Release -o artifacts/publish
+	@# Replace the file instead of overwriting it: macOS kills a signed binary that changes in place.
+	rm -f void
+	cp artifacts/publish/void void
 
 test:
-	go test -race ./...
+	dotnet test --solution Void.slnx
 
 deploy:
 	@if [ -z "$(HOST)" ]; then \

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>void</AssemblyName>
+    <RootNamespace>VoidDns</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks> <!-- Needed by the LibraryImport generator. -->
+    <PublishAot>true</PublishAot>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="11.0.1" />
+    <!-- Uses the SQLite library of the operating system, so publishing yields a single file. -->
+    <PackageReference Include="SQLitePCLRaw.provider.sqlite3" Version="3.0.5" />
+    <InternalsVisibleTo Include="Void.Tests" />
+  </ItemGroup>
+
+  <!-- The web UI is compiled into the binary. -->
+  <ItemGroup>
+    <EmbeddedResource Include="wwwroot/**" LogicalName="static/%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

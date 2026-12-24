@@ -1,10 +1,11 @@
 # Void
 
-A lightweight Go Pi-hole-style DNS network blocker with an embedded web interface and SQLite persistence for query logs, blocklists, manual allow/block rules, and DNS settings.
+A lightweight Pi-hole-style DNS network blocker, built with .NET 11 Native AOT, with an embedded web interface and SQLite persistence for query logs, blocklists, manual allow/block rules, and DNS settings.
 
 ## Features
 
-- **Pure Go DNS Server (UDP + TCP)**: Custom RFC 1035 wire parser/serializer.
+- **Single Native Binary**: Compiled ahead of time, with the web UI embedded. No .NET runtime needed on the machine that runs it.
+- **DNS Server (UDP + TCP)**: Custom RFC 1035 wire parser/serializer.
 - **SQLite Persistence (`void.db`)**: Stores all query logs, settings, blocklists, cached blocklist domains, and manual rules in `<data-dir>/void.db` (automatically migrates legacy `state.json` and `lists/*.list` on first startup).
 - **Flexible Blocking Modes**:
   - `null` (default): returns `0.0.0.0` for `A`, `::` for `AAAA`, and `NODATA` for other record types (`HTTPS`, `TXT`, etc.).
@@ -28,12 +29,17 @@ A lightweight Go Pi-hole-style DNS network blocker with an embedded web interfac
   - **Manual Rules**: Add/toggle/delete exact or wildcard allow and block rules.
   - **Settings & Test**: Configure upstream DNS servers, blocking mode, cache toggle/flush, auto-refresh interval, and test any domain live.
 
+## Requirements
+
+- **To build**: the [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0), plus a native toolchain for Native AOT (Xcode Command Line Tools on macOS, `clang` and `zlib1g-dev` on Debian/Ubuntu).
+- **To run**: nothing extra on macOS. Linux needs the system SQLite and OpenSSL libraries (`libsqlite3-0` and `libssl3` on Debian/Ubuntu).
+
 ## Quick Start
 
 ### Development / Unprivileged Port (`:5300`)
 
 ```bash
-go run .
+dotnet run --project src/Void
 ```
 
 Then open `http://localhost:8080` in your browser.
@@ -47,7 +53,7 @@ dig @127.0.0.1 -p 5300 example.com
 ### Build Single Binary
 
 ```bash
-go build -o void .
+make build
 ./void -dns-addr :5300 -http-addr :8080 -data-dir ./data
 ```
 
@@ -112,6 +118,5 @@ Void sets `SO_REUSEADDR` on both its UDP and TCP DNS listeners so binding a spec
 ## Running Tests
 
 ```bash
-go vet ./...
-go test -race -v ./...
+dotnet test --solution Void.slnx
 ```
