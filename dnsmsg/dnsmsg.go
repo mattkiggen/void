@@ -312,7 +312,7 @@ func ExtractCacheInfo(resp []byte) (rcode uint8, truncated bool, minTTL uint32, 
 
 	rrCount := int(hdr.ANCount) + int(hdr.NSCount)
 	hasTTL := false
-	for i := 0; i < rrCount; i++ {
+	for range rrCount {
 		nextOff, err := skipName(resp, offset)
 		if err != nil || nextOff+10 > len(resp) {
 			return 0, false, 0, false
@@ -406,7 +406,7 @@ func readName(pkt []byte, start int) (string, int, error) {
 			buf[pos] = '.'
 			pos++
 		}
-		for i := 0; i < length; i++ {
+		for i := range length {
 			c := pkt[offset+i]
 			if c >= 'A' && c <= 'Z' {
 				c += 'a' - 'A'

@@ -236,6 +236,82 @@ func TestCollectorQuickTotalsAndConcurrentFlush(t *testing.T) {
 	}
 }
 
+func TestCollectorPrune(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "void.db")
+	db := openTestDB(t, dbPath)
+	defer db.Close()
+
+	c, err := New(db)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer c.Close()
+
+	now := time.Now().UTC()
+	oldTime := now.Add(-8 * 24 * time.Hour)
+	recentTime := now.Add(-6 * 24 * time.Hour)
+
+	// Old entries that should be pruned.
+	c.Record(QueryEntry{Timestamp: oldTime, ClientIP: "10.0.0.1", Domain: "old-blocked.test", QType: "A", Status: StatusBlocked, Reason: "block_list", DurationMs: 1.0})
+	c.Record(QueryEntry{Timestamp: oldTime, ClientIP: "10.0.0.1", Domain: "old-allowed.test", QType: "A", Status: StatusAllowed, Reason: "default", DurationMs: 3.0})
+	c.Record(QueryEntry{Timestamp: oldTime, ClientIP: "10.0.0.1", Domain: "old-cached.test", QType: "A", Status: StatusCached, Reason: "cache", DurationMs: 0.5})
+	c.Record(QueryEntry{Timestamp: oldTime, ClientIP: "10.0.0.1", Domain: "old-error.test", QType: "A", Status: StatusError, Reason: "upstream_error", DurationMs: 5.5})
+
+	// Recent entries that should remain.
+	c.Record(QueryEntry{Timestamp: recentTime, ClientIP: "10.0.0.2", Domain: "recent-blocked.test", QType: "A", Status: StatusBlocked, Reason: "block_list", DurationMs: 2.0})
+	c.Record(QueryEntry{Timestamp: now, ClientIP: "10.0.0.2", Domain: "now-allowed.test", QType: "A", Status: StatusAllowed, Reason: "default", DurationMs: 4.0})
+
+	c.Flush()
+
+	// Warm the summary cache before pruning.
+	if _, err := c.Summary(); err != nil {
+		t.Fatalf("Summary before prune: %v", err)
+	}
+
+	deleted, err := c.Prune(now.Add(-DefaultLogRetention))
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if deleted != 4 {
+		t.Fatalf("Prune deleted = %d, want 4", deleted)
+	}
+
+	// Verify in-memory totals were decremented accurately.
+	totals := c.QuickTotals()
+	if totals.TotalQueries != 2 || totals.BlockedQueries != 1 || totals.AllowedQueries != 1 || totals.CachedQueries != 0 || totals.ErrorQueries != 0 {
+		t.Fatalf("unexpected QuickTotals after Prune: %+v", totals)
+	}
+	if totals.AvgLatencyMs != 3.0 {
+		t.Fatalf("AvgLatencyMs after Prune = %v, want 3.0", totals.AvgLatencyMs)
+	}
+
+	// Verify summary cache was invalidated and matches DB.
+	sum, err := c.Summary()
+	if err != nil {
+		t.Fatalf("Summary after prune: %v", err)
+	}
+	if sum.TotalQueries != 2 || sum.BlockedQueries != 1 || sum.AllowedQueries != 1 {
+		t.Fatalf("unexpected Summary after Prune: %+v", sum)
+	}
+
+	logs, err := c.QueryLogs(50, "all", "")
+	if err != nil {
+		t.Fatalf("QueryLogs after prune: %v", err)
+	}
+	if len(logs) != 2 || logs[0].Domain != "now-allowed.test" || logs[1].Domain != "recent-blocked.test" {
+		t.Fatalf("unexpected logs after Prune: %+v", logs)
+	}
+
+	// Second prune should be a no-op.
+	deleted2, err := c.Prune(now.Add(-DefaultLogRetention))
+	if err != nil {
+		t.Fatalf("second Prune: %v", err)
+	}
+	if deleted2 != 0 {
+		t.Fatalf("second Prune deleted = %d, want 0", deleted2)
+	}
+}
+
 func BenchmarkCollectorRecord(b *testing.B) {
 	dbPath := filepath.Join(b.TempDir(), "bench.db")
 	absPath, err := filepath.Abs(dbPath)

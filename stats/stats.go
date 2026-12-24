@@ -25,6 +25,10 @@ const (
 	recordQueueSize = 8192
 	recordBatchSize = 512
 	flushInterval   = 100 * time.Millisecond
+
+	// DefaultLogRetention is how long query logs are kept before automatic pruning.
+	DefaultLogRetention = 7 * 24 * time.Hour
+	pruneBatchSize      = 5000
 )
 
 // QueryEntry records a single resolved or blocked DNS query.
@@ -645,6 +649,89 @@ func (c *Collector) queryTop(query string, limit int) ([]CountItem, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+// Prune deletes query logs older than olderThan in bounded batches and updates
+// in-memory counters to match. It returns the total number of deleted rows.
+func (c *Collector) Prune(olderThan time.Time) (int64, error) {
+	cutoffMinute := olderThan.UTC().Unix() / 60
+
+	var (
+		totalDeleted   int64
+		blockedDeleted int64
+		cachedDeleted  int64
+		allowedDeleted int64
+		errorDeleted   int64
+		durSumDeleted  float64
+	)
+
+	for {
+		rows, err := c.writeDB.Query(
+			`DELETE FROM query_logs
+			 WHERE id IN (
+				SELECT id FROM query_logs
+				WHERE minute_bucket < ?
+				ORDER BY id ASC
+				LIMIT ?
+			 )
+			 RETURNING status, duration_ms`,
+			cutoffMinute,
+			pruneBatchSize,
+		)
+		if err != nil {
+			return totalDeleted, err
+		}
+
+		var batchCount int64
+		for rows.Next() {
+			var status string
+			var dur float64
+			if err := rows.Scan(&status, &dur); err != nil {
+				_ = rows.Close()
+				return totalDeleted, err
+			}
+			batchCount++
+			durSumDeleted += dur
+			switch status {
+			case StatusBlocked:
+				blockedDeleted++
+			case StatusCached:
+				cachedDeleted++
+			case StatusAllowed:
+				allowedDeleted++
+			case StatusError:
+				errorDeleted++
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return totalDeleted, err
+		}
+		_ = rows.Close()
+
+		totalDeleted += batchCount
+		if batchCount < pruneBatchSize {
+			break
+		}
+	}
+
+	if totalDeleted > 0 {
+		c.memMu.Lock()
+		c.totalQueries = max(0, c.totalQueries-totalDeleted)
+		c.blockedQueries = max(0, c.blockedQueries-blockedDeleted)
+		c.cachedQueries = max(0, c.cachedQueries-cachedDeleted)
+		c.allowedQueries = max(0, c.allowedQueries-allowedDeleted)
+		c.errorQueries = max(0, c.errorQueries-errorDeleted)
+		c.durationSumMs = max(0, c.durationSumMs-durSumDeleted)
+		c.gen.Add(1)
+		c.memMu.Unlock()
+
+		c.sumMu.Lock()
+		c.cachedValid = false
+		c.sumMu.Unlock()
+	}
+
+	return totalDeleted, nil
 }
 
 // Clear deletes all stored query logs from SQLite and resets in-memory counters.

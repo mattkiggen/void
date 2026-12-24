@@ -70,8 +70,9 @@ func main() {
 		log.Fatalf("failed to start DNS server: %v", err)
 	}
 
-	// Background blocklist auto-refresh loop.
+	// Background blocklist auto-refresh and query log retention loops.
 	go runAutoRefreshLoop(ctx, st, webSrv)
+	go runLogPruneLoop(ctx, col)
 
 	// webSrv.Start blocks, so run it in a goroutine and report its result on errCh.
 	// The buffer lets the goroutine exit even if nothing is reading any more.
@@ -106,6 +107,33 @@ func main() {
 	_ = dnsSrv.Close()
 	_ = col.Close()
 	_ = st.Close()
+}
+
+func runLogPruneLoop(ctx context.Context, col *stats.Collector) {
+	prune := func() {
+		deleted, err := col.Prune(time.Now().Add(-stats.DefaultLogRetention))
+		if err != nil {
+			log.Printf("stats: prune query logs: %v", err)
+			return
+		}
+		if deleted > 0 {
+			log.Printf("stats: pruned %d query logs older than %v", deleted, stats.DefaultLogRetention)
+		}
+	}
+
+	prune()
+
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			prune()
+		}
+	}
 }
 
 func runAutoRefreshLoop(ctx context.Context, st *store.Store, webSrv *web.Server) {
