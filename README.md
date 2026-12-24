@@ -2,6 +2,8 @@
 
 A lightweight Pi-hole-style DNS network blocker, built with .NET 11 Native AOT, with an embedded web interface and SQLite persistence for query logs, blocklists, manual allow/block rules, and DNS settings.
 
+![Void dashboard in the Tokyo Night theme, with a dithered black hole, query statistics and a one-hour timeline](docs/dashboard.png)
+
 ## Features
 
 - **Single Native Binary**: Compiled ahead of time, with the web UI embedded. No .NET runtime needed on the machine that runs it.
@@ -21,8 +23,8 @@ A lightweight Pi-hole-style DNS network blocker, built with .NET 11 Native AOT, 
   - Plain domain lists (`ads.example.com`)
   - Wildcards (`*.example.com`)
   - AdGuard-style domain filters (`||example.com^`)
-- **Embedded Web UI**:
-  - **Dashboard**: KPI metrics, 60-minute stacked bar chart, top blocked domains, top clients, quick pause/resume controls.
+- **Embedded Web UI**: Terminal-style interface with dithered graphics, seven themes (`t`) and keyboard control (`:` lists every command).
+  - **Dashboard**: KPI metrics, live black hole fed by your queries, 60-minute timeline, top blocked domains, top clients, quick pause/resume controls.
   - **Query Log**: Real-time filterable DNS query log with one-click **Block** / **Allow** buttons.
   - **Client Names**: Click any client IP in Top Clients or the Query Log to name it. The log can be searched by name. Names belong to the IP, so reserve addresses in your router's DHCP settings to keep them accurate.
   - **Blocklists**: Add custom URLs or one-click popular lists (StevenBlack, OISD Small, AdGuard DNS Filter, HaGeZi Light), toggle, refresh, or delete.

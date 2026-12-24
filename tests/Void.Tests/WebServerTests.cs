@@ -41,6 +41,7 @@ public sealed class WebServerTests : IAsyncLifetime
         [
             ("/", "text/html", "Void — Network DNS Ad"),
             ("/app.js", "text/javascript", "/api/status"),
+            ("/effects.js", "text/javascript", "VoidFx"),
             ("/style.css", "text/css", "{"),
         ])
         {

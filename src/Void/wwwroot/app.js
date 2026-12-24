@@ -1,10 +1,16 @@
 (() => {
   const CHART_MODE_KEY = 'void-chart-mode';
   const THEME_KEY = 'void-theme';
-  const RING_RADIUS = 17;
-  const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-  const DONUT_RADIUS = 64;
-  const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_RADIUS;
+  const THEMES = {
+    'tokyo-night': 'tokyo night',
+    catppuccin: 'catppuccin',
+    gruvbox: 'gruvbox',
+    everforest: 'everforest',
+    'matte-black': 'matte black',
+    'osaka-jade': 'osaka jade',
+    'catppuccin-latte': 'catppuccin latte',
+  };
+  const STATUS_LABELS = { allowed: 'allowed', cached: 'cached', blocked: 'blocked', error: 'error' };
 
   const prefersReducedMotion = () =>
     Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -35,59 +41,36 @@
     pointerDownNode: null,
     chartMode: loadStoredChartMode(),
     lastTimelineBuckets: [],
+    lastTotals: null,
+    hole: null,
     kpiValues: {},
     kpiRafs: {},
   };
 
   // Theme management
-  function getPreferredTheme() {
+  const currentTheme = () => document.documentElement.dataset.theme;
+
+  function showThemeName() {
+    document.getElementById('btn-theme').textContent = THEMES[currentTheme()];
+  }
+
+  function applyTheme(theme) {
+    if (theme === currentTheme()) return;
+    const viewport = { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    VoidFx.dissolve(VoidFx.cssColor('--bg'), viewport, 420);
+    document.documentElement.dataset.theme = theme;
     try {
-      const stored = localStorage.getItem(THEME_KEY);
-      if (stored === 'light' || stored === 'dark') return stored;
+      localStorage.setItem(THEME_KEY, theme);
     } catch {
-      // ignore storage access issues
+      // The theme then lasts until the page is reloaded.
     }
-    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      return 'dark';
-    }
-    return 'light';
+    showThemeName();
+    VoidFx.themeChanged();
   }
 
-  function applyTheme(theme, persist = false) {
-    const resolved = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = resolved;
-    const btn = document.getElementById('btn-theme-toggle');
-    if (btn) {
-      const nextLabel = resolved === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
-      btn.setAttribute('aria-label', nextLabel);
-      btn.setAttribute('title', nextLabel);
-    }
-    if (persist) {
-      try {
-        localStorage.setItem(THEME_KEY, resolved);
-      } catch {
-        // ignore storage access issues
-      }
-    }
-  }
-
-  function initTheme() {
-    applyTheme(getPreferredTheme(), false);
-    if (window.matchMedia) {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      const onChange = (e) => {
-        try {
-          const stored = localStorage.getItem(THEME_KEY);
-          if (stored === 'light' || stored === 'dark') return;
-        } catch {
-          // ignore
-        }
-        applyTheme(e.matches ? 'dark' : 'light', false);
-      };
-      if (mq.addEventListener) {
-        mq.addEventListener('change', onChange);
-      }
-    }
+  function nextTheme() {
+    const names = Object.keys(THEMES);
+    applyTheme(names[(names.indexOf(currentTheme()) + 1) % names.length]);
   }
 
   document.addEventListener('pointerdown', (e) => {
@@ -211,7 +194,8 @@
     const start = performance.now();
 
     function step(now) {
-      const progress = Math.min(1, (now - start) / duration);
+      // The first frame's timestamp can be earlier than start.
+      const progress = Math.min(1, Math.max(0, (now - start) / duration));
       const eased = 1 - Math.pow(1 - progress, 3);
       const current = prevVal + (nextVal - prevVal) * eased;
       el.textContent = formatter(progress < 1 ? current : nextVal);
@@ -236,8 +220,9 @@
       toggle.setAttribute('aria-checked', String(isOn));
     }
     if (text) {
-      text.textContent = isOn ? 'Blocking On' : 'Blocking Off';
+      text.textContent = isOn ? 'blocking on' : 'blocking off';
     }
+    document.documentElement.dataset.blocking = isOn ? 'on' : 'off';
   }
 
   async function loadStatus() {
@@ -278,16 +263,18 @@
         blockBar.style.width = `${Math.min(100, Math.max(0, blockPct)).toFixed(1)}%`;
       }
 
-      const ringProg = document.getElementById('kpi-cache-ring-progress');
-      if (ringProg) {
-        const clamped = Math.min(100, Math.max(0, cacheRate));
-        ringProg.style.strokeDasharray = String(RING_CIRCUMFERENCE.toFixed(3));
-        ringProg.style.strokeDashoffset = String((RING_CIRCUMFERENCE * (1 - clamped / 100)).toFixed(3));
+      document.getElementById('kpi-cache-bar').style.width = `${Math.min(100, Math.max(0, cacheRate)).toFixed(1)}%`;
+
+      // Queries since the previous update, for the black hole. Clearing the log makes these negative.
+      const last = state.lastTotals;
+      if (last) {
+        const newBlocked = blockedQueries - last.blocked;
+        state.hole.feed(newBlocked, totalQueries - last.total - newBlocked);
       }
+      state.lastTotals = { total: totalQueries, blocked: blockedQueries };
 
       const timeline = sum.timeline || [];
       state.lastTimelineBuckets = timeline;
-      renderKpiSparkline(timeline);
       renderTimelineChart(timeline);
       renderBreakdownChart(sum);
       renderCountTable('top-blocked-body', sum.top_blocked || [], 'No blocked queries yet', 'blocked');
@@ -304,83 +291,6 @@
       p.classList.toggle('active', p.dataset.status === target);
     });
     switchTab('logs');
-  }
-
-  function buildMonotonePath(points) {
-    if (!points.length) return '';
-    if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
-    const n = points.length;
-    const dx = new Array(n - 1);
-    const dy = new Array(n - 1);
-    const slopes = new Array(n - 1);
-    for (let i = 0; i < n - 1; i++) {
-      dx[i] = points[i + 1].x - points[i].x;
-      dy[i] = points[i + 1].y - points[i].y;
-      slopes[i] = dx[i] !== 0 ? dy[i] / dx[i] : 0;
-    }
-
-    const tangents = new Array(n);
-    tangents[0] = slopes[0];
-    tangents[n - 1] = slopes[n - 2];
-    for (let i = 1; i < n - 1; i++) {
-      if (slopes[i - 1] * slopes[i] <= 0) {
-        tangents[i] = 0;
-      } else {
-        const w1 = 2 * dx[i] + dx[i - 1];
-        const w2 = dx[i] + 2 * dx[i - 1];
-        tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
-      }
-    }
-
-    let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`;
-    for (let i = 0; i < n - 1; i++) {
-      const h = dx[i] / 3;
-      const cp1x = points[i].x + h;
-      const cp1y = points[i].y + tangents[i] * h;
-      const cp2x = points[i + 1].x - h;
-      const cp2y = points[i + 1].y - tangents[i + 1] * h;
-      d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${points[i + 1].x.toFixed(1)} ${points[i + 1].y.toFixed(1)}`;
-    }
-    return d;
-  }
-
-  function renderKpiSparkline(buckets) {
-    const el = document.getElementById('kpi-sparkline');
-    if (!el) return;
-    const slice = buckets.slice(-20);
-    const totals = slice.map(b => Number(b.allowed || 0) + Number(b.blocked || 0));
-    const sig = JSON.stringify(totals);
-    if (el.dataset.sig === sig) return;
-    el.dataset.sig = sig;
-
-    if (totals.length < 2) {
-      el.innerHTML = '';
-      return;
-    }
-
-    const w = 84;
-    const h = 26;
-    const maxVal = Math.max(...totals, 1);
-    const pts = totals.map((val, idx) => ({
-      x: (idx / (totals.length - 1)) * w,
-      y: h - 3 - (val / maxVal) * (h - 6),
-    }));
-
-    const linePath = buildMonotonePath(pts);
-    const areaPath = `${linePath} L ${w.toFixed(1)} ${h} L 0 ${h} Z`;
-
-    el.innerHTML = `
-      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="kpi-spark-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--grad-allowed-1)" stop-opacity="0.32" />
-            <stop offset="100%" stop-color="var(--grad-allowed-1)" stop-opacity="0.02" />
-          </linearGradient>
-        </defs>
-        <path d="${areaPath}" fill="url(#kpi-spark-grad)"></path>
-        <path d="${linePath}" fill="none" stroke="var(--grad-allowed-1)" stroke-width="1.75" stroke-linecap="round"></path>
-      </svg>
-    `;
   }
 
   // Renders a client as a button that opens the naming dialog. Named clients keep their IP visible.
@@ -415,8 +325,8 @@
                 ${isClients ? clientButton(item.name) : `<span class="truncate" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>`}
                 <button type="button" class="copy-btn" data-copy="${escapeHtml(item.name)}" title="Copy" aria-label="Copy ${escapeHtml(item.name)}">Copy</button>
               </div>
-              <div class="rank-bar-track" aria-hidden="true">
-                <div class="rank-bar-fill rank-bar-${escapeHtml(barKind)}" style="width:${pct}%"></div>
+              <div class="meter ${isClients ? 'series-allowed' : 'series-blocked'}" aria-hidden="true">
+                <div class="meter-fill" style="width:${pct}%"></div>
               </div>
             </div>
           </td>
@@ -428,373 +338,148 @@
 
   function renderTimelineChart(buckets) {
     const container = document.getElementById('timeline-chart');
-    if (!container) return;
     if (!buckets.length) {
       container.dataset.sig = '';
       container.innerHTML = '<div class="empty">No timeline data</div>';
       return;
     }
-
-    const mode = state.chartMode === 'bars' ? 'bars' : 'area';
-    const sig = `${mode}:${JSON.stringify(buckets)}`;
+    const sig = `${state.chartMode}:${JSON.stringify(buckets)}`;
     if (container.dataset.sig === sig) return;
-
-    const shouldAnimate = !container.dataset.sig || container.dataset.mode !== mode;
     container.dataset.sig = sig;
-    container.dataset.mode = mode;
 
-    const width = 820;
-    const height = 216;
-    const padLeft = 40;
-    const padRight = 14;
-    const padTop = 14;
-    const padBottom = 28;
-    const plotW = width - padLeft - padRight;
-    const plotH = height - padTop - padBottom;
-    const baseY = padTop + plotH;
+    if (!container.querySelector('.plot')) buildTimelinePlot(container);
+    drawTimeline();
+  }
 
-    let maxVal = 1;
-    for (const b of buckets) {
-      const total = (b.allowed || 0) + (b.blocked || 0);
-      if (total > maxVal) maxVal = total;
-    }
+  const timelineMax = () => {
+    const max = Math.max(...state.lastTimelineBuckets.map(b => b.allowed + b.blocked));
+    // An even maximum keeps the middle label a whole number.
+    return Math.max(2, max + (max % 2));
+  };
 
-    const step = plotW / buckets.length;
-    const barW = Math.max(4, step - 3.5);
-
-    const defs = `
-      <defs>
-        <linearGradient id="tl-grad-allowed" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--grad-allowed-1)" stop-opacity="0.34" />
-          <stop offset="100%" stop-color="var(--grad-allowed-2)" stop-opacity="0.02" />
-        </linearGradient>
-        <linearGradient id="tl-grad-blocked" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--grad-blocked-1)" stop-opacity="0.38" />
-          <stop offset="100%" stop-color="var(--grad-blocked-2)" stop-opacity="0.04" />
-        </linearGradient>
-        <linearGradient id="tl-bar-allowed" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--grad-allowed-2)" />
-          <stop offset="100%" stop-color="var(--grad-allowed-1)" stop-opacity="0.82" />
-        </linearGradient>
-        <linearGradient id="tl-bar-blocked" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--grad-blocked-2)" />
-          <stop offset="100%" stop-color="var(--grad-blocked-1)" stop-opacity="0.88" />
-        </linearGradient>
-      </defs>
-    `;
-
-    const midVal = Math.round(maxVal / 2);
-    const gridLines = `
-      <text x="${padLeft - 8}" y="${padTop + 4}" fill="var(--muted)" font-size="11" text-anchor="end">${formatNumber(maxVal)}</text>
-      <text x="${padLeft - 8}" y="${padTop + plotH / 2 + 4}" fill="var(--muted)" font-size="11" text-anchor="end">${formatNumber(midVal)}</text>
-      <text x="${padLeft - 8}" y="${baseY + 4}" fill="var(--muted)" font-size="11" text-anchor="end">0</text>
-      <line x1="${padLeft}" y1="${padTop}" x2="${width - padRight}" y2="${padTop}" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
-      <line x1="${padLeft}" y1="${padTop + plotH / 2}" x2="${width - padRight}" y2="${padTop + plotH / 2}" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
-      <line x1="${padLeft}" y1="${baseY}" x2="${width - padRight}" y2="${baseY}" stroke="var(--chart-baseline)" />
-    `;
-
-    const labelIndices = [0, 15, 30, 45, buckets.length - 1];
-    const xLabels = labelIndices
-      .filter(idx => idx >= 0 && idx < buckets.length)
-      .map(idx => {
-        const x = mode === 'bars'
-          ? padLeft + idx * step + step / 2
-          : padLeft + (buckets.length > 1 ? (idx / (buckets.length - 1)) * plotW : plotW / 2);
-        return `<text x="${x.toFixed(1)}" y="${height - 6}" fill="var(--muted)" font-size="11" text-anchor="middle">${escapeHtml(buckets[idx].label)}</text>`;
-      }).join('');
-
-    const coords = buckets.map((b, i) => {
-      const allowed = Number(b.allowed || 0);
-      const blocked = Number(b.blocked || 0);
-      const total = allowed + blocked;
-      const x = mode === 'bars'
-        ? padLeft + i * step + step / 2
-        : padLeft + (buckets.length > 1 ? (i / (buckets.length - 1)) * plotW : plotW / 2);
-      const allowedY = baseY - (allowed / maxVal) * plotH;
-      const totalY = baseY - (total / maxVal) * plotH;
-      return { x, allowedY, totalY, allowed, blocked, total, label: b.label };
+  function drawTimeline() {
+    const plot = document.querySelector('#timeline-chart .plot');
+    const buckets = state.lastTimelineBuckets;
+    if (!plot || !buckets.length) return;
+    const max = timelineMax();
+    plot.querySelector('.plot-max').textContent = formatNumber(max);
+    plot.querySelector('.plot-mid').textContent = formatNumber(max / 2);
+    plot.querySelectorAll('.plot-x').forEach(el => {
+      const idx = Math.min(buckets.length - 1, Number(el.dataset.idx));
+      el.textContent = buckets[idx].label;
+      el.style.left = `${((idx + 0.5) / buckets.length) * 100}%`;
     });
+    const total = buckets.reduce((sum, b) => sum + b.allowed + b.blocked, 0);
+    const blocked = buckets.reduce((sum, b) => sum + b.blocked, 0);
+    plot.setAttribute('aria-label', `Queries per minute over the last hour: ${formatNumber(total)} in total, ${formatNumber(blocked)} blocked. Use the left and right arrow keys to read each minute.`);
+    VoidFx.timeline(plot.querySelector('canvas'), buckets, max, state.chartMode);
+    showTimelinePoint();
+  }
 
-    let seriesHtml = '';
-    if (mode === 'bars') {
-      const bars = coords.map((c, i) => {
-        const bx = padLeft + i * step + (step - barW) / 2;
-        const allowedH = baseY - c.allowedY;
-        const blockedH = c.allowedY - c.totalY;
-        let rects = '';
-        if (allowedH > 0) {
-          rects += `<rect class="tl-bar-rect" data-idx="${i}" x="${bx.toFixed(1)}" y="${c.allowedY.toFixed(1)}" width="${barW.toFixed(1)}" height="${allowedH.toFixed(1)}" fill="url(#tl-bar-allowed)" rx="${blockedH > 0 ? 1 : 2.5}"></rect>`;
-        }
-        if (blockedH > 0) {
-          rects += `<rect class="tl-bar-rect" data-idx="${i}" x="${bx.toFixed(1)}" y="${c.totalY.toFixed(1)}" width="${barW.toFixed(1)}" height="${blockedH.toFixed(1)}" fill="url(#tl-bar-blocked)" rx="2.5"></rect>`;
-        }
-        if (c.total === 0) {
-          rects += `<rect class="tl-bar-rect" data-idx="${i}" x="${bx.toFixed(1)}" y="${(baseY - 1.5).toFixed(1)}" width="${barW.toFixed(1)}" height="1.5" fill="var(--chart-baseline)" rx="0.75"></rect>`;
-        }
-        return rects;
-      }).join('');
-      seriesHtml = `<g class="tl-series">${bars}</g>`;
-    } else {
-      const allowedPts = coords.map(c => ({ x: c.x, y: c.allowedY }));
-      const totalPts = coords.map(c => ({ x: c.x, y: c.totalY }));
-      const allowedLine = buildMonotonePath(allowedPts);
-      const totalLine = buildMonotonePath(totalPts);
+  let timelinePoint = null;
 
-      const allowedArea = `${allowedLine} L ${coords[coords.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${coords[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
-
-      // Stacked blocked band between allowedLine (reversed) and totalLine
-      const reversedAllowed = buildMonotonePath([...allowedPts].reverse());
-      const blockedBand = `${totalLine} L ${coords[coords.length - 1].x.toFixed(1)} ${coords[coords.length - 1].allowedY.toFixed(1)} ${reversedAllowed.replace(/^M/, 'L')} Z`;
-
-      seriesHtml = `
-        <g class="tl-area-series">
-          <path d="${allowedArea}" fill="url(#tl-grad-allowed)"></path>
-          <path d="${blockedBand}" fill="url(#tl-grad-blocked)"></path>
-          <path d="${allowedLine}" fill="none" stroke="var(--grad-allowed-1)" stroke-width="2" stroke-linecap="round"></path>
-          <path d="${totalLine}" fill="none" stroke="var(--grad-blocked-1)" stroke-width="2" stroke-linecap="round"></path>
-        </g>
-      `;
-    }
-
-    const hoverOverlay = `
-      <line id="tl-crosshair" class="tl-crosshair" x1="0" y1="${padTop}" x2="0" y2="${baseY}" opacity="0"></line>
-      <circle id="tl-dot-allowed" class="tl-hover-dot" cx="0" cy="0" r="4.5" fill="var(--grad-allowed-1)" opacity="0"></circle>
-      <circle id="tl-dot-blocked" class="tl-hover-dot" cx="0" cy="0" r="4.5" fill="var(--grad-blocked-1)" opacity="0"></circle>
-      <rect class="tl-hit-area" x="${padLeft}" y="${padTop}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair"></rect>
+  function showTimelinePoint() {
+    const plot = document.querySelector('#timeline-chart .plot');
+    const cursor = plot.querySelector('.plot-cursor');
+    const tooltip = plot.querySelector('.chart-tooltip');
+    const buckets = state.lastTimelineBuckets;
+    const b = timelinePoint === null ? null : buckets[timelinePoint];
+    cursor.hidden = tooltip.hidden = !b;
+    if (!b) return;
+    const total = b.allowed + b.blocked;
+    const pct = total > 0 ? ((b.blocked / total) * 100).toFixed(1) : '0.0';
+    tooltip.innerHTML = `
+      <strong>${escapeHtml(b.label)}</strong>
+      <div class="tt-row"><span><span class="swatch series-allowed"></span>allowed</span><span>${formatNumber(b.allowed)}</span></div>
+      <div class="tt-row"><span><span class="swatch series-blocked"></span>blocked</span><span>${formatNumber(b.blocked)}</span></div>
+      <div class="tt-row"><span>total</span><span>${formatNumber(total)} (${pct}% blocked)</span></div>
     `;
+    const step = plot.clientWidth / buckets.length;
+    cursor.style.left = `${timelinePoint * step}px`;
+    cursor.style.width = `${Math.max(2, step)}px`;
+    const after = (timelinePoint + 1) * step + 10;
+    const fits = after + tooltip.offsetWidth <= plot.clientWidth;
+    tooltip.style.left = `${fits ? after : Math.max(0, timelinePoint * step - tooltip.offsetWidth - 10)}px`;
+  }
 
-    container.classList.toggle('chart-animate', shouldAnimate);
+  function buildTimelinePlot(container) {
     container.innerHTML = `
-      <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="DNS queries timeline">
-        ${defs}
-        ${gridLines}
-        ${seriesHtml}
-        ${xLabels}
-        ${hoverOverlay}
-      </svg>
-      <div id="tl-tooltip" class="chart-tooltip" role="status" aria-hidden="true"></div>
+      <div class="plot" role="img" tabindex="0">
+        <div class="plot-line" style="top:0"></div>
+        <div class="plot-line" style="top:50%"></div>
+        <span class="plot-y plot-max" style="top:0"></span>
+        <span class="plot-y plot-mid" style="top:50%"></span>
+        <span class="plot-y" style="top:100%">0</span>
+        ${[2, 15, 30, 45, 57].map(i => `<span class="plot-x" data-idx="${i}"></span>`).join('')}
+        <canvas></canvas>
+        <div class="plot-cursor" hidden></div>
+        <div class="chart-tooltip" role="status" hidden></div>
+      </div>
     `;
-
-    const svg = container.querySelector('svg');
-    const hitArea = svg.querySelector('.tl-hit-area');
-    const crosshair = svg.querySelector('#tl-crosshair');
-    const dotAllowed = svg.querySelector('#tl-dot-allowed');
-    const dotBlocked = svg.querySelector('#tl-dot-blocked');
-    const tooltip = container.querySelector('#tl-tooltip');
-    const barRects = mode === 'bars' ? Array.from(svg.querySelectorAll('.tl-bar-rect')) : [];
-
-    function hideTooltip() {
-      crosshair.setAttribute('opacity', '0');
-      dotAllowed.setAttribute('opacity', '0');
-      dotBlocked.setAttribute('opacity', '0');
-      tooltip.classList.remove('visible');
-      tooltip.setAttribute('aria-hidden', 'true');
-      if (barRects.length) {
-        barRects.forEach(r => r.classList.remove('dimmed'));
-      }
-    }
-
-    hitArea.addEventListener('pointermove', (e) => {
-      const rect = svg.getBoundingClientRect();
-      if (!rect.width) return;
-      const svgX = ((e.clientX - rect.left) / rect.width) * width;
-      const clampedX = Math.min(padLeft + plotW, Math.max(padLeft, svgX));
-      let idx = 0;
-      if (mode === 'bars') {
-        idx = Math.min(coords.length - 1, Math.max(0, Math.floor((clampedX - padLeft) / step)));
-      } else if (coords.length > 1) {
-        idx = Math.min(coords.length - 1, Math.max(0, Math.round(((clampedX - padLeft) / plotW) * (coords.length - 1))));
-      }
-
-      const pt = coords[idx];
-      if (!pt) return;
-
-      crosshair.setAttribute('x1', pt.x.toFixed(1));
-      crosshair.setAttribute('x2', pt.x.toFixed(1));
-      crosshair.setAttribute('opacity', '1');
-
-      dotAllowed.setAttribute('cx', pt.x.toFixed(1));
-      dotAllowed.setAttribute('cy', pt.allowedY.toFixed(1));
-      dotAllowed.setAttribute('opacity', pt.allowed > 0 || pt.total === 0 ? '1' : '0');
-
-      dotBlocked.setAttribute('cx', pt.x.toFixed(1));
-      dotBlocked.setAttribute('cy', pt.totalY.toFixed(1));
-      dotBlocked.setAttribute('opacity', pt.blocked > 0 ? '1' : '0');
-
-      if (barRects.length) {
-        barRects.forEach(r => r.classList.toggle('dimmed', Number(r.dataset.idx) !== idx));
-      }
-
-      const blockPct = pt.total > 0 ? ((pt.blocked / pt.total) * 100).toFixed(1) : '0.0';
-      tooltip.innerHTML = `
-        <div class="tt-time">${escapeHtml(pt.label)}</div>
-        <div class="tt-row">
-          <span class="tt-label"><span class="tt-dot" style="background:var(--grad-allowed-1)"></span>Allowed / Cached</span>
-          <strong>${formatNumber(pt.allowed)}</strong>
-        </div>
-        <div class="tt-row">
-          <span class="tt-label"><span class="tt-dot" style="background:var(--grad-blocked-1)"></span>Blocked</span>
-          <strong>${formatNumber(pt.blocked)}</strong>
-        </div>
-        <div class="tt-divider"></div>
-        <div class="tt-row">
-          <span>Total (${blockPct}% blocked)</span>
-          <strong>${formatNumber(pt.total)}</strong>
-        </div>
-      `;
-
-      const containerWidth = container.clientWidth || rect.width;
-      const pxX = (pt.x / width) * rect.width;
-      const tipW = tooltip.offsetWidth || 170;
-      const left = pxX + tipW + 18 > containerWidth
-        ? Math.max(8, pxX - tipW - 14)
-        : Math.min(containerWidth - tipW - 8, pxX + 14);
-      tooltip.style.left = `${left.toFixed(0)}px`;
-      tooltip.classList.add('visible');
-      tooltip.setAttribute('aria-hidden', 'false');
+    const plot = container.querySelector('.plot');
+    const select = idx => {
+      timelinePoint = idx;
+      showTimelinePoint();
+    };
+    plot.addEventListener('pointermove', (e) => {
+      const rect = plot.getBoundingClientRect();
+      const n = state.lastTimelineBuckets.length;
+      select(Math.min(n - 1, Math.max(0, Math.floor(((e.clientX - rect.left) / rect.width) * n))));
     });
-
-    hitArea.addEventListener('pointerleave', hideTooltip);
+    plot.addEventListener('pointerleave', () => select(null));
+    plot.addEventListener('blur', () => select(null));
+    plot.addEventListener('keydown', (e) => {
+      const n = state.lastTimelineBuckets.length;
+      if (e.key === 'ArrowLeft') select(timelinePoint === null ? n - 1 : Math.max(0, timelinePoint - 1));
+      else if (e.key === 'ArrowRight') select(timelinePoint === null ? 0 : Math.min(n - 1, timelinePoint + 1));
+      else return;
+      e.preventDefault();
+    });
+    new ResizeObserver(drawTimeline).observe(plot);
   }
 
   function renderBreakdownChart(sum) {
     const container = document.getElementById('breakdown-chart');
-    if (!container) return;
-
-    const allowed = Number(sum.allowed_queries || 0);
-    const cached = Number(sum.cached_queries || 0);
-    const blocked = Number(sum.blocked_queries || 0);
-    const errored = Number(sum.error_queries || 0);
-    const total = allowed + cached + blocked + errored;
-
-    const sig = JSON.stringify([allowed, cached, blocked, errored]);
+    const rows = ['allowed', 'cached', 'blocked', 'error']
+      .map(key => ({ key, count: Number(sum[`${key}_queries`] || 0) }));
+    const sig = JSON.stringify(rows);
     if (container.dataset.sig === sig) return;
     container.dataset.sig = sig;
+    const total = rows.reduce((n, r) => n + r.count, 0);
 
-    const slices = [
-      { key: 'allowed', label: 'Allowed', count: allowed, grad: 'donut-grad-allowed', swatch: 'linear-gradient(135deg, var(--grad-allowed-1), var(--grad-allowed-2))' },
-      { key: 'cached', label: 'Cached', count: cached, grad: 'donut-grad-cached', swatch: 'linear-gradient(135deg, var(--grad-cached-1), var(--grad-cached-2))' },
-      { key: 'blocked', label: 'Blocked', count: blocked, grad: 'donut-grad-blocked', swatch: 'linear-gradient(135deg, var(--grad-blocked-1), var(--grad-blocked-2))' },
-    ];
-    if (errored > 0) {
-      slices.push({ key: 'error', label: 'Errors', count: errored, grad: 'donut-grad-error', swatch: 'linear-gradient(135deg, var(--grad-warning-1), var(--grad-warning-2))' });
-    }
-
-    const defs = `
-      <defs>
-        <linearGradient id="donut-grad-allowed" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="var(--grad-allowed-1)" />
-          <stop offset="100%" stop-color="var(--grad-allowed-2)" />
-        </linearGradient>
-        <linearGradient id="donut-grad-cached" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="var(--grad-cached-1)" />
-          <stop offset="100%" stop-color="var(--grad-cached-2)" />
-        </linearGradient>
-        <linearGradient id="donut-grad-blocked" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="var(--grad-blocked-1)" />
-          <stop offset="100%" stop-color="var(--grad-blocked-2)" />
-        </linearGradient>
-        <linearGradient id="donut-grad-error" x1="0%" y1="0%" x2="100%" y2="100%">
-          <stop offset="0%" stop-color="var(--grad-warning-1)" />
-          <stop offset="100%" stop-color="var(--grad-warning-2)" />
-        </linearGradient>
-      </defs>
-    `;
-
-    let offset = 0;
-    const activeSlices = slices.filter(s => s.count > 0);
-    const gap = activeSlices.length > 1 ? 3 : 0;
-    const circles = total > 0
-      ? activeSlices.map(s => {
-          const arcLen = (s.count / total) * DONUT_CIRCUMFERENCE;
-          const drawLen = Math.max(2, arcLen - gap);
-          const dashOffset = -offset;
-          offset += arcLen;
-          return `<circle class="donut-slice" data-slice="${s.key}" cx="90" cy="90" r="${DONUT_RADIUS}" fill="none" stroke="url(#${s.grad})" stroke-width="15" stroke-linecap="round" stroke-dasharray="${drawLen.toFixed(2)} ${(DONUT_CIRCUMFERENCE - drawLen).toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}" transform="rotate(-90 90 90)"><title>${escapeHtml(s.label)}: ${formatNumber(s.count)} — click to view in Query Log</title></circle>`;
-        }).join('')
-      : '';
-
-    const legendRows = slices.map(s => {
-      const pct = total > 0 ? ((s.count / total) * 100).toFixed(1) : '0.0';
-      return `
-        <div class="breakdown-row" data-slice="${s.key}" role="button" tabindex="0" title="View ${escapeHtml(s.label)} in Query Log">
-          <span class="breakdown-name">
-            <span class="breakdown-swatch" style="background:${s.swatch}"></span>
-            <span>${escapeHtml(s.label)}</span>
+    if (!container.childElementCount) {
+      container.innerHTML = rows.map(({ key }) => `
+        <button type="button" class="breakdown-row series-${key}" data-status="${key}" title="View ${key} queries in the log">
+          <span class="breakdown-head">
+            <span><span class="swatch" aria-hidden="true"></span>${STATUS_LABELS[key]}</span>
+            <span><span class="breakdown-count"></span> <span class="breakdown-pct"></span></span>
           </span>
-          <span class="breakdown-stats">
-            <span class="breakdown-count">${formatNumber(s.count)}</span>
-            <span class="breakdown-pct">${pct}%</span>
-            <span class="breakdown-arrow" aria-hidden="true">&#8250;</span>
-          </span>
-        </div>
-      `;
-    }).join('');
-
-    container.innerHTML = `
-      <div class="donut-stage">
-        <svg viewBox="0 0 180 180" role="img" aria-label="DNS query distribution">
-          ${defs}
-          <circle cx="90" cy="90" r="${DONUT_RADIUS}" fill="none" stroke="var(--surface-subtle)" stroke-width="15"></circle>
-          ${circles}
-        </svg>
-        <div class="donut-center">
-          <div class="donut-center-value" id="donut-center-val">${formatNumber(total)}</div>
-          <div class="donut-center-label" id="donut-center-lbl">Total queries</div>
-        </div>
-      </div>
-      <div class="breakdown-legend">${legendRows}</div>
-    `;
-
-    const centerVal = container.querySelector('#donut-center-val');
-    const centerLbl = container.querySelector('#donut-center-lbl');
-    const sliceEls = Array.from(container.querySelectorAll('.donut-slice'));
-    const rowEls = Array.from(container.querySelectorAll('.breakdown-row'));
-
-    function setActiveSlice(key) {
-      if (!key) {
-        sliceEls.forEach(el => {
-          el.classList.remove('active', 'dimmed');
-        });
-        rowEls.forEach(el => el.classList.remove('active'));
-        centerVal.textContent = formatNumber(total);
-        centerLbl.textContent = 'Total queries';
-        return;
-      }
-      const match = slices.find(s => s.key === key);
-      if (!match) return;
-      const pct = total > 0 ? ((match.count / total) * 100).toFixed(1) : '0.0';
-      sliceEls.forEach(el => {
-        const isMatch = el.dataset.slice === key;
-        el.classList.toggle('active', isMatch);
-        el.classList.toggle('dimmed', !isMatch);
+          <span class="meter" aria-hidden="true"><span class="meter-fill" style="width:0"></span></span>
+        </button>
+      `).join('') + '<div class="breakdown-total"><span>total</span><span></span></div>';
+      container.addEventListener('click', (e) => {
+        const row = e.target.closest('.breakdown-row');
+        if (row) openLogsWithStatus(row.dataset.status);
       });
-      rowEls.forEach(el => el.classList.toggle('active', el.dataset.slice === key));
-      centerVal.textContent = `${pct}%`;
-      centerLbl.textContent = match.label;
     }
-
-    sliceEls.forEach(el => {
-      el.addEventListener('pointerenter', () => setActiveSlice(el.dataset.slice));
-      el.addEventListener('pointerleave', () => setActiveSlice(null));
-      el.addEventListener('click', () => openLogsWithStatus(el.dataset.slice));
+    rows.forEach(({ key, count }) => {
+      const row = container.querySelector(`[data-status="${key}"]`);
+      const pct = total > 0 ? (count / total) * 100 : 0;
+      row.querySelector('.breakdown-count').textContent = formatNumber(count);
+      row.querySelector('.breakdown-pct').textContent = `${pct.toFixed(1)}%`;
+      row.querySelector('.meter-fill').style.width = `${pct}%`;
     });
-    rowEls.forEach(el => {
-      el.addEventListener('pointerenter', () => setActiveSlice(el.dataset.slice));
-      el.addEventListener('pointerleave', () => setActiveSlice(null));
-      el.addEventListener('click', () => openLogsWithStatus(el.dataset.slice));
-      el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          openLogsWithStatus(el.dataset.slice);
-        }
-      });
-    });
+    container.querySelector('.breakdown-total span:last-child').textContent = formatNumber(total);
   }
 
+  const statusBadge = (status, label = status) =>
+    `<span class="badge series-${escapeHtml(status)}"><span class="swatch" aria-hidden="true"></span>${escapeHtml(label)}</span>`;
+
   function syncChartModeButtons() {
-    document.querySelectorAll('#chart-mode-toggle .seg-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.chartMode === state.chartMode);
+    document.querySelectorAll('#chart-mode-toggle button').forEach(btn => {
+      const active = btn.dataset.chartMode === state.chartMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -824,12 +509,11 @@
       return;
     }
     tbody.innerHTML = logs.map(e => {
-      const badgeClass = `badge-${escapeHtml(e.status)}`;
       const isBlocked = e.status === 'blocked';
       const isError = e.status === 'error';
       const actionType = isBlocked ? 'allow' : 'block';
       const actionLabel = isBlocked ? 'Allow' : 'Block';
-      const actionBtnClass = isBlocked ? 'btn-allow' : 'btn-danger';
+      const actionBtnClass = isBlocked ? '' : 'btn-danger';
       const detail = e.source ? `${e.reason} (${e.source})` : e.reason;
       const reasonCell = isError
         ? `<td>
@@ -841,8 +525,8 @@
         : `<td class="truncate" title="${escapeHtml(detail)}">${escapeHtml(detail)}</td>`;
 
       return `
-        <tr class="${isError ? 'row-error' : ''}">
-          <td class="mono">${escapeHtml(formatTime(e.timestamp))}</td>
+        <tr>
+          <td class="mono nowrap">${escapeHtml(formatTime(e.timestamp))}</td>
           <td>${e.client_ip ? clientButton(e.client_ip) : '-'}</td>
           <td class="mono">
             <div class="domain-cell">
@@ -851,7 +535,7 @@
             </div>
           </td>
           <td><span class="mono">${escapeHtml(e.qtype)}</span></td>
-          <td><span class="badge ${badgeClass}">${escapeHtml(e.status)}</span></td>
+          <td>${statusBadge(e.status)}</td>
           ${reasonCell}
           <td class="num mono">${Number(e.duration_ms || 0).toFixed(1)} ms</td>
           <td class="num">
@@ -915,7 +599,7 @@
         </td>
         <td class="mono truncate" title="${escapeHtml(bl.url)}">${escapeHtml(bl.url)}</td>
         <td class="num mono">${formatNumber(bl.domain_count)}</td>
-        <td>${escapeHtml(formatDateTime(bl.last_updated))}</td>
+        <td class="nowrap">${escapeHtml(formatDateTime(bl.last_updated))}</td>
         <td class="num">
           <div class="action-group">
             <button class="btn btn-secondary btn-sm" data-refresh-bl="${escapeHtml(bl.id)}">Refresh</button>
@@ -958,7 +642,7 @@
           <input type="checkbox" data-toggle-rule="${escapeHtml(r.id)}" ${r.enabled ? 'checked' : ''} aria-label="Enable rule for ${escapeHtml(r.domain)}" />
         </td>
         <td>
-          <span class="badge ${r.type === 'allow' ? 'badge-allowed' : 'badge-blocked'}">${escapeHtml(r.type)}</span>
+          ${statusBadge(r.type === 'allow' ? 'allowed' : 'blocked', r.type)}
         </td>
         <td class="mono">${escapeHtml(r.domain)}</td>
         <td>${r.include_subdomains ? 'Yes (*.domain)' : 'Exact only'}</td>
@@ -983,9 +667,19 @@
   }
 
   function switchTab(tab) {
+    if (state.activeTab !== tab) {
+      const rect = document.querySelector('main').getBoundingClientRect();
+      const top = Math.max(0, rect.top);
+      const height = Math.min(window.innerHeight, rect.bottom) - top;
+      VoidFx.dissolve(VoidFx.cssColor('--panel'), { left: rect.left, top, width: rect.width, height }, 200);
+      window.scrollTo(0, 0);
+    }
     state.activeTab = tab;
     document.querySelectorAll('.nav-tab').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.tab === tab);
+      const active = btn.dataset.tab === tab;
+      btn.classList.toggle('active', active);
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
     });
     document.querySelectorAll('.tab-panel').forEach(panel => {
       panel.classList.toggle('active', panel.id === `tab-${tab}`);
@@ -1012,14 +706,7 @@
     }, 2000);
   }
 
-  // Theme toggle button
-  const themeBtn = document.getElementById('btn-theme-toggle');
-  if (themeBtn) {
-    themeBtn.addEventListener('click', () => {
-      const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
-      applyTheme(current === 'dark' ? 'light' : 'dark', true);
-    });
-  }
+  document.getElementById('btn-theme').addEventListener('click', nextTheme);
 
   // Chart mode segmented control
   const chartToggle = document.getElementById('chart-mode-toggle');
@@ -1226,7 +913,7 @@
   document.getElementById('btn-update-all').addEventListener('click', async (e) => {
     const btn = e.target;
     btn.disabled = true;
-    btn.textContent = 'Updating...';
+    btn.textContent = 'updating...';
     try {
       await api('/api/blocklists/refresh', { method: 'POST' });
       showToast('Blocklists updated', 'success');
@@ -1236,7 +923,7 @@
       showToast(err.message, 'error');
     } finally {
       btn.disabled = false;
-      btn.textContent = 'Update All Lists';
+      btn.textContent = 'update all';
     }
   });
 
@@ -1410,8 +1097,8 @@
       });
       const dec = res.decision || {};
       const badge = dec.blocked
-        ? '<span class="badge badge-blocked">Blocked</span>'
-        : '<span class="badge badge-allowed">Allowed</span>';
+        ? statusBadge('blocked')
+        : statusBadge('allowed');
 
       let resolveHtml = '';
       if (resolve) {
@@ -1439,8 +1126,162 @@
     }
   });
 
+  // Command menu and keyboard shortcuts
+  const palette = document.getElementById('palette');
+  const paletteInput = document.getElementById('palette-input');
+  const paletteList = document.getElementById('palette-list');
+  let paletteMatches = [];
+  let paletteIndex = 0;
+
+  function focusSearch() {
+    if (state.activeTab !== 'rules') switchTab('logs');
+    document.getElementById(state.activeTab === 'rules' ? 'rule-search' : 'log-search').focus();
+  }
+
+  const click = id => document.getElementById(id).click();
+
+  function commands() {
+    return [
+      { name: 'Go to dashboard', key: '1', run: () => switchTab('dashboard') },
+      { name: 'Go to query log', key: '2', run: () => switchTab('logs') },
+      { name: 'Go to blocklists', key: '3', run: () => switchTab('blocklists') },
+      { name: 'Go to rules', key: '4', run: () => switchTab('rules') },
+      { name: 'Go to config', key: '5', run: () => switchTab('settings') },
+      { name: `Turn blocking ${state.protectionEnabled ? 'off' : 'on'}`, key: 'shift+b', run: () => click('blocking-toggle') },
+      { name: 'Search the query log', key: '/', run: () => { switchTab('logs'); focusSearch(); } },
+      { name: 'Next theme', key: 't', run: nextTheme },
+      { name: 'Start screensaver', key: 'z', run: startScreensaver },
+      { name: 'Update all blocklists', key: '', run: () => { switchTab('blocklists'); click('btn-update-all'); } },
+      { name: 'Flush DNS cache', key: '', run: () => click('btn-flush-cache') },
+      ...Object.entries(THEMES).map(([id, name]) => ({
+        name: `Theme: ${name}`,
+        key: id === currentTheme() ? 'current' : '',
+        run: () => applyTheme(id),
+      })),
+    ];
+  }
+
+  function renderPalette() {
+    const words = paletteInput.value.toLowerCase().split(/\s+/).filter(Boolean);
+    paletteMatches = commands().filter(c => words.every(w => c.name.toLowerCase().includes(w)));
+    paletteIndex = Math.max(0, Math.min(paletteIndex, paletteMatches.length - 1));
+    paletteList.innerHTML = paletteMatches.map((c, i) => `
+      <li id="palette-${i}" class="palette-item" role="option" data-index="${i}" aria-selected="${i === paletteIndex}">
+        <span>${escapeHtml(c.name)}</span><span>${escapeHtml(c.key)}</span>
+      </li>
+    `).join('') || '<li class="empty">No matching command</li>';
+    if (paletteMatches.length) paletteInput.setAttribute('aria-activedescendant', `palette-${paletteIndex}`);
+    else paletteInput.removeAttribute('aria-activedescendant');
+    paletteList.children[paletteIndex].scrollIntoView({ block: 'nearest' });
+  }
+
+  function openPalette() {
+    paletteInput.value = '';
+    paletteIndex = 0;
+    palette.showModal();
+    renderPalette();
+  }
+
+  function runPaletteCommand(index) {
+    const command = paletteMatches[index];
+    if (!command) return;
+    palette.close();
+    command.run();
+  }
+
+  paletteInput.addEventListener('input', () => {
+    paletteIndex = 0;
+    renderPalette();
+  });
+  paletteInput.addEventListener('keydown', (e) => {
+    const n = paletteMatches.length;
+    if (e.key === 'Enter') runPaletteCommand(paletteIndex);
+    else if (e.key === 'ArrowDown' && n) paletteIndex = (paletteIndex + 1) % n;
+    else if (e.key === 'ArrowUp' && n) paletteIndex = (paletteIndex + n - 1) % n;
+    else return;
+    e.preventDefault();
+    if (palette.open) renderPalette();
+  });
+  paletteList.addEventListener('click', (e) => {
+    const item = e.target.closest('.palette-item');
+    if (item) runPaletteCommand(Number(item.dataset.index));
+  });
+  palette.addEventListener('click', (e) => {
+    if (e.target === palette) palette.close();
+  });
+  document.querySelectorAll('[data-open-palette]').forEach(btn => btn.addEventListener('click', openPalette));
+
+  const screensaver = document.getElementById('screensaver');
+  let screensaverHole = null;
+
+  function startScreensaver() {
+    screensaver.showModal();
+    // Kept for next time; it doesn't draw while the dialog is closed.
+    screensaverHole ??= VoidFx.blackHole(screensaver.querySelector('canvas'), 4);
+    const hole = screensaverHole;
+    const timer = setInterval(() => hole.feed(3, 2), 2000);
+    let origin = null;
+    const stop = (e) => {
+      // Ignore the small movement that comes with letting go of the mouse.
+      if (e.type === 'pointermove') {
+        origin ??= [e.clientX, e.clientY];
+        if (Math.hypot(e.clientX - origin[0], e.clientY - origin[1]) < 12) return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      screensaver.close();
+    };
+    const events = ['keydown', 'pointerdown', 'pointermove'];
+    events.forEach(type => screensaver.addEventListener(type, stop));
+    screensaver.addEventListener('close', () => {
+      clearInterval(timer);
+      events.forEach(type => screensaver.removeEventListener(type, stop));
+    }, { once: true });
+  }
+
+  const keyActions = {
+    search: focusSearch,
+    theme: nextTheme,
+    blocking: () => click('blocking-toggle'),
+    screensaver: startScreensaver,
+  };
+  document.querySelectorAll('[data-key-action]').forEach(btn => {
+    btn.addEventListener('click', () => keyActions[btn.dataset.keyAction]());
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (!document.querySelector('dialog[open]')) openPalette();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || document.querySelector('dialog[open]')) return;
+    if (e.target.matches('input:not([type=checkbox]), select, textarea')) {
+      if (e.key === 'Escape') e.target.blur();
+      return;
+    }
+    const tab = document.querySelectorAll('.nav-tab')[Number(e.key) - 1];
+    const action = { '/': focusSearch, ':': openPalette, '?': openPalette, t: nextTheme, B: keyActions.blocking, z: startScreensaver }[e.key];
+    if (tab) switchTab(tab.dataset.tab);
+    else if (action) action();
+    else return;
+    e.preventDefault();
+  });
+
+  function updateClock() {
+    const now = new Date();
+    document.getElementById('clock').textContent =
+      `${now.toLocaleDateString([], { weekday: 'long' })} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  }
+
   // Initial load
-  initTheme();
+  if (!THEMES[currentTheme()]) document.documentElement.dataset.theme = 'tokyo-night';
+  showThemeName();
+  VoidFx.wallpaper(document.getElementById('wallpaper'));
+  VoidFx.onThemeChange(drawTimeline);
+  state.hole = VoidFx.blackHole(document.getElementById('hole'), 3);
+  updateClock();
+  setInterval(updateClock, 1000);
   syncChartModeButtons();
   loadStatus();
   loadDashboard();
